@@ -1,0 +1,22 @@
+# build products
+build/
+muse-server
+tests/bin/
+tests/tok_build/
+ref/tools/ref_logits
+ref/tools/ref_mtmd
+ref/tools/ref_dump
+server.log
+.DS_Store
+
+# model files and reference dumps
+*.gguf
+models/
+ref/data/*.ref
+ref/data/*.dump
+ref/data/*.log
+
+# large local test prompts (source text of other projects)
+ref/data/p_long.*
+ref/data/p_38k.*
+ref/data/p_40k.*

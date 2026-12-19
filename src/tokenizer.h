@@ -1,0 +1,51 @@
+// Byte-level BPE tokenizer for Muse-Glimmer 1.5 (GGUF tokenizer.ggml.model = "gpt2", pre = "inkling2").
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace mg {
+
+class GGUF;
+
+class Tokenizer {
+public:
+    explicit Tokenizer(const GGUF & gguf);   // throws std::runtime_error on unsupported vocab
+    ~Tokenizer();
+
+    // Text -> ids.  With parse_special, literal special-token text such as "<|eot|>" maps to
+    // its single id; otherwise it is tokenized as plain text, except <|start|> and <|message|>, which
+    // the reference always matches.  No BOS/EOS is ever added (the chat template writes
+    // <|begin_of_text|> itself).
+    std::vector<int32_t> encode(std::string_view text, bool parse_special = true) const;
+
+    // Tokenizes the concatenation of `spans` as ONE text, so words and merges cross span boundaries exactly as
+    // they would for the joined string, but special tokens (<|start|>, <|eot|>, ...) are only recognised
+    // where they lie entirely inside trusted spans.  With every span trusted this equals encode(joined, true).
+    struct Span {
+        std::string_view text;
+        bool trusted;
+    };
+    std::vector<int32_t> encode_spans(const std::vector<Span> & spans) const;
+
+    // ids -> bytes.  Special (control) tokens are rendered as their literal text when render_special,
+    // otherwise skipped.  The result may end in an incomplete UTF-8 sequence if the ids do.
+    std::string decode(const std::vector<int32_t> & ids, bool render_special = true) const;
+
+    // Raw bytes of one token (for special tokens: the literal text).
+    const std::string & piece(int32_t id) const;
+
+    bool is_special(int32_t id) const;                    // token_type != normal
+    bool is_control(int32_t id) const;                    // control/unknown/unused; not <|start|> / <|message|> (see encode)
+    int32_t token_id(std::string_view text) const;        // exact vocabulary lookup, -1 if absent
+    int n_vocab() const;
+    int32_t eos_id() const;                               // tokenizer.ggml.eos_token_id
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace mg
