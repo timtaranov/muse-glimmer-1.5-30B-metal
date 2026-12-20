@@ -497,6 +497,11 @@ inline void encode_row(uint32_t type, const uint8_t * src, size_t r, size_t K, i
         }
         return;
     }
+    if (fmt == F_N4 && type != GG_Q4_0 && type != GG_Q4_K && type != GG_IQ3_S) {
+        dequant_range(type, src, e0, e0 + K, tmp);
+        encode_f32(tmp, K, F_N4, dst);
+        return;
+    }
     uint8_t * hd = dst;                                            // (a, b) per unit
     uint8_t * qh = dst + nb * 4;                                   // F_N5 only
     uint8_t * qs = dst + nb * 4 + (fmt == F_N5 ? nb * 4 : 0);

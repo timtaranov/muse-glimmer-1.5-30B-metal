@@ -47,8 +47,11 @@ void usage(const char * prog, const std::string & default_model) {
            "  --port N         port to listen on, 0 = any free port (default: 8080)\n"
            "  --ctx N          maximum context length in tokens (default: engine default)\n"
            "  --batch N        prompt-processing batch size (default: engine default)\n"
-           "  --draft N        tokens drafted per generation pass by the draft model, 0-15, 0 = off\n"
-           "                   (default 15; drafts are verified, so the output is the same for any N)\n"
+           "  --draft N        candidate tokens verified per generation pass, 0-31, 0 = off\n"
+           "                   (default 31; drafts are verified, so the output is the same for any N)\n"
+           "  --low-mem        process prompts at full precision instead of with 8-bit copies of the weights\n"
+           "                   (25 GB less memory, output closer to llama.cpp's, prompts about 2.5x slower;\n"
+           "                   the 8-bit copies are only made on Macs with 80 GB or more)\n"
            "  --draft-model FILE\n"
            "                   GGUF of the model's DFlash drafter (e.g. Muse-Glimmer-1.5-30B-dflash-Q8_0.gguf).\n"
            "                   Without it: $MUSE_DRAFT\n"
@@ -136,10 +139,12 @@ int main(int argc, char ** argv) {
             }
         } else if (arg == "--draft") {
             int_value(eopt.draft, 0);
-            if (eopt.draft > 15) {
-                fprintf(stderr, "error: --draft must be 0-15\n");
+            if (eopt.draft > 31) {
+                fprintf(stderr, "error: --draft must be 0-31\n");
                 return 2;
             }
+        } else if (arg == "--low-mem") {
+            eopt.low_mem = true;
         } else if (arg == "--alias") {
             sopt.alias = value();
         } else if (arg == "--api-key") {
