@@ -314,7 +314,7 @@ private:
     void resnorm(int N, B cur, int addMode, B add, B w2, B w, float eps, B outH, uint32_t ldo, B outF = B(nil), B tap = B(nil), uint32_t tapLd = 0, bool emitXS = false);
     void forward_batch(const int32_t * toks, int N, int pos0, bool wantLogits);
     // generation
-    void mv(int Bn, int mode, const Mat & W, B x, uint32_t ldx, B y, uint32_t ldy, id<MTLBuffer> gate = nil, bool xsReady = false);
+    void mv(int Bn, int mode, const Mat & W, B x, uint32_t ldx, B y, uint32_t ldy, bool xsReady = false);
     void dec_attention(int nKV, B K, B V, int Bn, int pos0, B P, uint32_t ldp, bool hasGate, uint32_t gateOff,
                        int win, bool causal, B outH, uint32_t ldo, bool tree = false);
     void run_pass(const int32_t * toks, int Bn, int pos, const int * parent = nullptr);
@@ -645,6 +645,10 @@ void EngineImpl::load_hparams(const GGUF & g) {
     AIN = 2 * DQ + 2 * DKV;
     LDX = FF;
     PW = AIN;
+    // what the kernels assume: norms and quantizers walk a row in blocks of 128 held by 8 SIMD groups (at most 7
+    // blocks each), the int8 GEMMs work on tiles of 128 rows and slices of D columns
+    if (D % 128 || D / 128 > 56 || DQ % 128 || DQ > D || AIN % 128 || FF % 128 || FF % D || FF / D > 8)
+        throw std::runtime_error("engine: this build is specialised for Muse-Glimmer-1.5-30B; unexpected model dimensions");
 
     if (dfile) {
         const GGUF & d = *dfile;
@@ -683,6 +687,8 @@ void EngineImpl::load_hparams(const GGUF & g) {
         FD = (uint32_t) dp.taps.size() * D;
         NCO = 2 * dp.convK * (D / dp.convG);
         PW = std::max(PW, std::max(dAIN, dKVALL));
+        if (dKVALL % 128 || dp.taps.size() > 8)
+            throw std::runtime_error("engine: unexpected dimensions in the drafter");
         hasDraft = true;
     }
 }
@@ -690,7 +696,7 @@ void EngineImpl::load_hparams(const GGUF & g) {
 void EngineImpl::build_library() {
     NSString * src = [[NSString alloc] initWithBytes:kernels_metal_src length:kernels_metal_src_len encoding:NSUTF8StringEncoding];
     MTLCompileOptions * o = [MTLCompileOptions new];
-    o.languageVersion = (MTLLanguageVersion)((4 << 16) | 1);
+    o.languageVersion = MTLLanguageVersion4_1;      // (macOS 27: the int8 x int8 matmul of prompt processing)
     o.preprocessorMacros = @{
         @"D": @(hp.D), @"FF": @(hp.FF), @"NH": @(hp.NH), @"DH": @(hp.DH),
         @"AQ": @(AQ), @"AC": @(AC), @"ANSG": @(ANSG), @"MVR": @(mvr), @"M8SG": @(m8sg), @"M8T": @(m8t), @"BMAX": @(BMAX),
@@ -1029,6 +1035,15 @@ void EngineImpl::ensure_kv(int upto) {
     if (upto <= kvCap) return;
     int cap = std::max(kvCap, 8192);
     while (cap < upto + 256) cap *= 2;   // slack: attention reads whole key tiles
+    // set_prompt() asks for 1024 positions beyond the prompt; nothing ever needs more than this
+    cap = std::min(cap, (opt.max_ctx + 1024 + 256 + 127) & ~127);
+    if (cap < upto + 256) throw std::runtime_error("engine: attention cache request beyond the context limit");
+    {
+        const size_t need = (size_t) cap * 2 * std::max((size_t) hp.nLayers * DKV, hasDraft ? (size_t) dp.nLayers * dDKV : (size_t) 0);
+        if (need > (size_t) dev.maxBufferLength)
+            throw std::runtime_error("engine: a context of " + std::to_string(upto) + " tokens needs an attention cache buffer of " +
+                                     std::to_string(need >> 30) + " GB, more than this GPU allows; lower --ctx");
+    }
     flush(true);
     auto grow_all = [&](id<MTLBuffer> __strong & b, int nL, size_t width) {
         if (nL <= 0) return;
@@ -1050,7 +1065,7 @@ void EngineImpl::ensure_kv(int upto) {
         grow_all(bDKV, dp.nLayers, dDKV);
     }
     kvCap = cap;
-    partChunks = cap / 256 + 2;
+    partChunks = std::max(66, cap / CHUNK_KEYS + 2);   // dec_attention: at most 64 chunks of fewer than CHUNK_KEYS keys, else chunks of CHUNK_KEYS
     drop_buf(bPart);
     // per chunk: the rows of all KV heads of a pass (BMAX * NH), each [max, sum, 0, 0, acc (DH)]
     bPart = new_buf((size_t) partChunks * BMAX * hp.NH * (hp.DH + 4) * 4, true);
@@ -1341,9 +1356,9 @@ void EngineImpl::forward_batch(const int32_t * toks, int N, int pos0, bool wantL
 // ----------------------------------------------------------------------------------------------------
 // generation
 // ----------------------------------------------------------------------------------------------------
-// y[b][r] (op)= <W_r, x_b> for the rows of W and Bn right-hand sides.  mode 0 stores f32, 1 adds,
-// 3 stores silu(gate[b][r]) * <W_r, x_b> as halves.
-void EngineImpl::mv(int Bn, int mode, const Mat & W, B x, uint32_t ldx, B y, uint32_t ldy, id<MTLBuffer> gate, bool xsReady) {
+// y[b][r] (op)= <W_r, x_b> for the rows of W and Bn right-hand sides.  mode 0 stores f32, 1 adds.  xsReady: bXS
+// already holds the unit sums of x (from d_resnorm or d_swiglu_xs), which 4-bit rows need.
+void EngineImpl::mv(int Bn, int mode, const Mat & W, B x, uint32_t ldx, B y, uint32_t ldy, bool xsReady) {
     MvArgs a{W.K, ldx, ldy, (uint32_t) Bn};
     for (const Seg & sg : W.segs) {
         const B w(W.buf, sg.off);
@@ -1366,8 +1381,7 @@ void EngineImpl::mv(int Bn, int mode, const Mat & W, B x, uint32_t ldx, B y, uin
             continue;
         }
         fc(Bn, mode, sg.fmt);
-        if (mode == 3) groups("d_mv", a, {w, x, B(gate, (size_t) sg.row0 * 4), B(y.buf, y.off + (size_t) sg.row0 * 2)}, sg.rows / mvr, 1, 32);
-        else groups("d_mv", a, {w, x, B(y.buf, y.off + (size_t) sg.row0 * 4), B(nil)}, sg.rows / mvr, 1, 32);
+        groups("d_mv", a, {w, x, B(y.buf, y.off + (size_t) sg.row0 * 4)}, sg.rows / mvr, 1, 32);
     }
 }
 
@@ -1421,7 +1435,7 @@ void EngineImpl::run_pass(const int32_t * toks, int Bn, int pos, const int * par
         resnorm(Bn, B(bDCur), il > 0 ? 1 : 0, B(bDA), il > 0 ? B(layers[il - 1].small, layers[il - 1].oPF * 4) : B(nil), B(L.small, L.oN1 * 4), hp.eps,
                 B(bDXh), LDX, B(nil), tk >= 0 ? B(bDFeat, (size_t) tk * D * 2) : B(nil), FD, /*emitXS=*/true);
         if (profFine) prof("d norm");
-        mv(Bn, 0, L.IN, B(bDXh), LDX, B(bDP), AIN, nil, /*xsReady=*/true);
+        mv(Bn, 0, L.IN, B(bDXh), LDX, B(bDP), AIN, /*xsReady=*/true);
         if (profFine) prof("d mv in");
         APrepArgs pa{(uint32_t) Bn, (uint32_t) pos, AIN, 0, 0, 2 * DQ, 2 * DQ + DKV, (uint32_t) hp.NKV, L.swa ? 2u : 0u, 1.0f / sqrtf((float) hp.DH), hp.eps, 0};
         groups("k_attn_prep", pa, {B(bDP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bDRope), B(bDQG), kv_k(il), kv_v(il)}, hp.NH + 2 * hp.NKV, Bn, 32);
@@ -1431,24 +1445,24 @@ void EngineImpl::run_pass(const int32_t * toks, int Bn, int pos, const int * par
         if (profFine) prof("d mv out");
         resnorm(Bn, B(bDCur), 1, B(bDA), B(L.small, L.oPA * 4), B(L.small, L.oN2 * 4), hp.eps, B(bDXh), LDX, B(nil), B(nil), 0, /*emitXS=*/true);
         if (profFine) prof("d norm");
-        mv(Bn, 0, L.GU, B(bDXh), LDX, B(bDGU), 2 * FF, nil, /*xsReady=*/true);
+        mv(Bn, 0, L.GU, B(bDXh), LDX, B(bDGU), 2 * FF, /*xsReady=*/true);
         if (profFine) prof("d mv gu");
         groups("d_swiglu_xs", ActArgs{(uint32_t) Bn, 0, 0, 0}, {B(bDGU), B(bDAct), B(bXS)}, FF / 128, Bn, 32);
         if (profFine) prof("d act");
-        mv(Bn, 0, L.DN, B(bDAct), FF, B(bDA), D, nil, /*xsReady=*/true);
+        mv(Bn, 0, L.DN, B(bDAct), FF, B(bDA), D, /*xsReady=*/true);
         if (profFine) prof("d mv down");
         else if (profOn) prof(L.swa ? "local layer" : "global layer");
         else if (il == 1 || il == 17 || il == 35) flush(false);
     }
     resnorm(Bn, B(bDCur), 1, B(bDA), B(layers.back().small, layers.back().oPF * 4), B(bOutNorm), hp.eps, B(bDXh), LDX, B(nil), B(nil), 0, /*emitXS=*/true);
-    mv(Bn, 0, head, B(bDXh), LDX, B(bLogits), hp.vocab, nil, /*xsReady=*/true);
+    mv(Bn, 0, head, B(bDXh), LDX, B(bLogits), hp.vocab, /*xsReady=*/true);
     CapArgs cp{(uint32_t) (Bn * hp.vocab), hp.logitScale, hp.softcap, 0};
     threads("k_softcap", cp, {B(bLogits)}, (size_t) Bn * hp.vocab, 1);
     prof("head");
     if (hasDraft) {
         mv(Bn, 0, dFC, B(bDFeat), FD, B(bDA), D);
         resnorm(Bn, B(bDA), 0, B(nil), B(nil), B(bDNorms), dp.eps, B(bDXh), LDX, B(nil), B(nil), 0, /*emitXS=*/true);
-        mv(Bn, 0, dKV, B(bDXh), LDX, B(bDP), dKVALL, nil, /*xsReady=*/true);
+        mv(Bn, 0, dKV, B(bDXh), LDX, B(bDP), dKVALL, /*xsReady=*/true);
         inject_kv(Bn, pos, B(bDP), dKVALL, dp.ropeBase != hp.ropeBase ? bDRope2 : bDRope);
     }
     flush(true);
@@ -1517,7 +1531,7 @@ int EngineImpl::draft_block(int32_t anchor, int pos, int nb, int32_t * out, floa
         conv(0, B(bBXf), L, L.oCF, B(bDXh), B(nil));
         mv(nb, 0, L.GU, B(bDXh), LDX, B(bDGU), 2 * FF);
         groups("d_swiglu_xs", ActArgs{(uint32_t) nb, 0, 0, 0}, {B(bDGU), B(bDAct), B(bXS)}, FF / 128, nb, 32);
-        mv(nb, 0, L.DN, B(bDAct), FF, B(bDA), D, nil, /*xsReady=*/true);
+        mv(nb, 0, L.DN, B(bDAct), FF, B(bDA), D, /*xsReady=*/true);
         conv(1, B(bDA), L, L.oCF, B(nil), B(bBA));
         if (!profOn && il == 0) flush(false);
     }
@@ -1694,6 +1708,7 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     if (opt.verbose && keep < seq.size())
         fprintf(stderr, "engine: rollback %zu -> %zu tokens (common prefix %zu)\n", seq.size(), keep, common);
     seq.resize(keep);
+    ngIndexed = std::min(ngIndexed, (int) keep);     // positions after the kept prefix get new tokens: index them again
     passN = 0;
     lastPassAcc = 0;
     curPassAcc = 0;
@@ -2090,10 +2105,13 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
         };
         reset();
         set_prompt(std::vector<int32_t>(warm.begin(), warm.begin() + wPos), nullptr);
-        // Measure right at the hardware descriptor bucket boundaries: 1, 2, 8, 16, 24, BMAX
-        const int at[] = {1, 2, 8, 16, 24, BMAX};
+        // Measure at the ends of the matmul kernels' buckets (1-8, 9-16, 17-24, 25-BMAX).  With every matrix
+        // tiled a pass costs what its bucket costs.  A file that also has rows for the plain kernel (IQ2, IQ3)
+        // pays for those per token, so its cost rises within a bucket: measure both ends of the buckets a
+        // draft can use and interpolate.
+        const std::vector<int> at = allTiled ? std::vector<int>{1, 2, 8, 16, 24, BMAX} : std::vector<int>{1, 2, 8, 9, 16, 17, 24, BMAX};
         float cMv[BMAX + 1] = {}, cMm[BMAX + 1] = {};
-        for (size_t k = 0; k < sizeof at / sizeof *at; ++k) {
+        for (size_t k = 0; k < at.size(); ++k) {
             const int n = at[k];
             if (n > 0 && k > 0 && n <= at[k - 1]) continue;
             const bool skipMv = tryMm8 && allTiled && n > 2 && cMm[2] <= cMv[2] * 1.15f;
@@ -2104,7 +2122,7 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
                 const float f = (float) (m - at[k - 1]) / (float) (n - at[k - 1]);
                 cMv[m] = cMv[at[k - 1]] + f * (cMv[n] - cMv[at[k - 1]]);
                 // Bucketed d_mm8/d_mm4 pays the bucket step immediately upon crossing 2->3, 8->9, 16->17, 24->25
-                if (n >= 8) cMm[m] = std::max(cMm[at[k - 1]], cMm[n] - 0.05f * (float) (n - m));
+                if (allTiled && n >= 8) cMm[m] = std::max(cMm[at[k - 1]], cMm[n] - 0.05f * (float) (n - m));
                 else cMm[m] = cMm[at[k - 1]] + f * (cMm[n] - cMm[at[k - 1]]);
             }
         }

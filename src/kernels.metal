@@ -27,7 +27,7 @@ static inline half4 toh4(float4 v) { return half4(clamp(v, -65000.0f, 65000.0f))
 
 // Function constants (generation kernels and the format readers): loop counts and formats are compiled in.
 constant uint FC_B [[function_constant(0)]];      // tokens in the pass
-constant uint FC_MODE [[function_constant(1)]];   // mat-vec epilogue: 0 store, 1 add, 3 silu(gate) * up -> half
+constant uint FC_MODE [[function_constant(1)]];   // mat-vec epilogue: 0 store, 1 add
 constant uint FC_FMT [[function_constant(2)]];    // weight row format (weights.h)
 
 // Row formats: a row of K weights is [per-unit headers][codes], a unit being 32 weights (see weights.h).
@@ -955,7 +955,6 @@ kernel void d_attn_merge(constant DAttnArgs & a, device const float * part, devi
 // One SIMD group per MVR weight rows.
 //   FC_MODE 0: y[b * ldy + r]  = <w_r, x_b>
 //   FC_MODE 1: y[b * ldy + r] += <w_r, x_b>
-//   FC_MODE 3: yh[b * ldy + r] = silu(y[b * ldy + r]) * <w_r, x_b>      (y holds the gate projection)
 struct MvArgs { uint K; uint ldx; uint ldy; uint Bn; };
 
 #ifndef MVR
@@ -964,7 +963,7 @@ struct MvArgs { uint K; uint ldx; uint ldy; uint Bn; };
 
 // (The right-hand sides are read from memory inside the row loop on purpose: holding FC_B x 32 of them in
 // registers next to the decoded weights spills, which is an order of magnitude slower.)
-kernel void d_mv(constant MvArgs & a, device const uchar * W, device const half * x, device float * y, device half * yh,
+kernel void d_mv(constant MvArgs & a, device const uchar * W, device const half * x, device float * y,
                  uint3 tg [[threadgroup_position_in_grid]], ushort tis [[thread_index_in_threadgroup]]) {
     const uint r0 = tg.x * MVR;
     const uint nb = a.K / 32;
@@ -1002,8 +1001,7 @@ kernel void d_mv(constant MvArgs & a, device const uchar * W, device const half 
             if (tis != 0) continue;
             const ulong o = (ulong) b * a.ldy + r0 + r;
             if (FC_MODE == 0) y[o] = v;
-            else if (FC_MODE == 1) y[o] += v;
-            else yh[o] = half(clamp(silu1(y[o]) * v, -65000.0f, 65000.0f));
+            else y[o] += v;
         }
 }
 
@@ -1028,11 +1026,14 @@ static inline void run_d_mm8(constant MvArgs & a, device const uchar * W, device
     constexpr ushort CAP = (BDESC * M8T) / (32 * SG) * 2;
     float acc[CAP];
     ushort row[CAP];
-    const ushort cap = co.get_capacity();
+    // (a thread holds BDESC * M8T / (32 * SG) elements of the result; the bound on cap and on the indices keeps
+    // a different split, or an element that is not valid, from reaching past the arrays, the scales or xs.
+    // Testing is_valid_element() here instead costs 4 ms per pass in the 24-row kernels.)
+    const ushort cap = min((ushort) co.get_capacity(), CAP);
     #pragma unroll
     for (ushort i = 0; i < cap; ++i) {
         acc[i] = 0.0f;
-        row[i] = (ushort) co.get_multidimensional_index(i)[0];
+        row[i] = min((ushort) co.get_multidimensional_index(i)[0], (ushort) (M8T - 1));
     }
     for (uint u = u0; u < u1; ++u) {
         device const uchar * t = base + (ulong) u * Q8T_UNIT;
@@ -1073,12 +1074,12 @@ static inline void run_d_mm4(constant MvArgs & a, device const uchar * W, device
     constexpr ushort CAP = (BDESC * M8T) / (32 * SG) * 2;
     float acc[CAP];
     ushort row[CAP], tok[CAP];
-    const ushort cap = co.get_capacity();
+    const ushort cap = min((ushort) co.get_capacity(), CAP);
     #pragma unroll
     for (ushort i = 0; i < cap; ++i) {
         acc[i] = 0.0f;
-        row[i] = (ushort) co.get_multidimensional_index(i)[0];
-        tok[i] = (ushort) co.get_multidimensional_index(i)[1];
+        row[i] = min((ushort) co.get_multidimensional_index(i)[0], (ushort) (M8T - 1));
+        tok[i] = min((ushort) co.get_multidimensional_index(i)[1], (ushort) (BDESC - 1));
     }
     for (uint u = u0; u < u1; ++u) {
         device const uchar * t = base + (ulong) u * N4L_UNIT;
@@ -1121,12 +1122,6 @@ kernel void d_xsum(constant MvArgs & a, device const half * x, device float * xs
     float4 t = 0;
     for (uint i = 0; i < 8; ++i) t += float4(v[i]);
     xs[gid.y * (FF / 32) + gid.x] = t.x + t.y + t.z + t.w;
-}
-
-// yh = silu(g) * u for n values, 4 per thread
-kernel void d_act(constant ActArgs & a, device const float * g, device const float * u, device half * yh, uint gid [[thread_position_in_grid]]) {
-    if (gid >= a.N) return;
-    ((device half4 *) yh)[gid] = toh4(silu4(ld4(g + gid * 4)) * ld4(u + gid * 4));
 }
 
 // Fused decode SwiGLU on contiguous [gate (FF) | up (FF)] rows + 32-element unit sums `xs` (1 SIMD group per 128 elements).
@@ -1210,12 +1205,9 @@ kernel void k_topk16(constant TopKArgs & a, device const float * logits, device 
     }
 }
 
-// GPU KV-cache tree compactor: moves accepted rows `srcRows[0..nMoves-1]` to `dstRows[0..nMoves-1]` across all layers
-// inside unified `[nLayers, kvCap, width]` half buffers (must run sequentially in depth order when src > dst, which holds
-// by construction since depth <= row index in BFS/best-first trees! Wait: each layer slice is independent, so grid.y = layer
-// and inside one threadgroup we loop step = 0..nMoves-1 sequentially with a barrier so even if a row were chained it's safe!).
-struct CompactArgs { uint nMoves; uint kvCap; uint width; uint passPos; uint4 src0; uint4 src1; uint4 src2; uint4 src3; uint4 dst0; uint4 dst1; uint4 dst2; uint4 dst3; };
-// Simpler: pass pairs `(srcOff, dstOff)` in a small constant array!
+// Moves the cache rows of the accepted path of a tree pass to their positions, in all layers: buf is
+// [layers][layerStride halves], a row is `width` halves.  One threadgroup per layer does the moves in order (a
+// destination may be the source of an earlier move, never of a later one).
 struct CompactMove { uint srcPos; uint dstPos; };
 struct CompactHdr { uint nMoves; uint width; uint layerStride; uint pad; CompactMove mv[32]; };
 kernel void k_compact(constant CompactHdr & h, device half4 * buf,
@@ -1226,7 +1218,7 @@ kernel void k_compact(constant CompactHdr & h, device half4 * buf,
         const ulong src = (ulong) h.mv[s].srcPos * w4;
         const ulong dst = (ulong) h.mv[s].dstPos * w4;
         for (uint i = tid; i < w4; i += 64) layer[dst + i] = layer[src + i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_device);
     }
 }
 

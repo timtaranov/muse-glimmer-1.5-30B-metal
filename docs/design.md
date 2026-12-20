@@ -33,13 +33,17 @@ non-causal model of the same width that shares the model's embeddings and output
 
 ## What sets the speed
 
+Generation passes after a 2K-token prompt, on a cool machine (after minutes of load they take
+5–10% longer):
+
 | Pass over | Q8_0 | Q8_0 before tiling: plain kernel / integer matmul | Q4_K_XL | Q4_K_XL, plain kernel |
 |---|---|---|---|---|
-| 1 token | 54 ms | 55 ms / – | 32 ms (plain kernel) | 33 ms |
-| 8 tokens | 56 ms | 93 ms / 83 ms | 39 ms | 72 ms |
-| 16 tokens | 57 ms | 192 ms / 84 ms | 40 ms | 166 ms |
-| 24 tokens | 62 ms | – | 45 ms | – |
-| 32 tokens | 66 ms | – | 50 ms | – |
+| 1 token | 57 ms | 55 ms / – | 39 ms | 44 ms |
+| 8 tokens | 57 ms | 93 ms / 83 ms | 39 ms | 72 ms |
+| 16 tokens | 61 ms | 192 ms / 84 ms | 41 ms | 166 ms |
+| 17 tokens | 68 ms | – | 50 ms | – |
+| 24 tokens | 72 ms | – | 53 ms | – |
+| 32 tokens | 74 ms | – | 55 ms | – |
 
 - **A generation pass reads every weight once.** 28 GB in 55–58 ms is about 500 GB/s, the memory
   bandwidth of the GPU. Nothing makes a single-token pass of this file faster; llama.cpp takes
@@ -62,26 +66,37 @@ non-causal model of the same width that shares the model's embeddings and output
   and `b` times the sum of the unit's activations, fused directly into `d_resnorm` and
   `d_swiglu_xs`. Merging `[ffn_gate | ffn_up]` into one matrix (`LayerW::GU`) and splitting
   `ffn_down` (`6,656` rows = 104 tiles) 3 ways across K (`d_reduce3`, 312 threadgroups across M5
-  Max's 40 GPU cores) brings a 16-token pass down to 39–40 ms on `Q4_K_XL` and 57 ms on `Q8_0`.
+  Max's 40 GPU cores) brings a 16-token pass down to 41 ms on `Q4_K_XL` (45 ms in v0.1.0).
 - **Bucketed passes up to 32 tokens (`BMAX = 32`).** Separate static-extent kernels are compiled
   for buckets of 8, 16 (2 SIMD groups), 24 and 32 rows (4 SIMD groups) with `relaxed_precision`.
   Passing the true step-function bucket cost (`passCost[1..32]`) to the tree selector avoids
-  crossing the 16→24 or 24→32 cliffs on low-confidence prose while verifying deep 24–32 token
-  chains on predictable code.
+  crossing the 16→17 or 24→25 cliffs on low-confidence prose while verifying deep 24–32 token
+  chains on predictable code. The step is 9 ms from 16 to 17 tokens, so the larger passes pay
+  only when about 20% more tokens are expected from them: over the benchmark requests the nodes
+  deeper than 15 supplied under 2% of the accepted tokens. Files with weights the matmul kernels do
+  not take (IQ2, IQ3) pay for those per token, so their cost is measured at both ends of each
+  bucket and rises in between.
 - **Fast 4-bit drafter + hybrid context 4-gram speculation.** Holding the drafter's linear layers
   and output head in 4-bit tiled `F_N4L`, finding top-16 candidates on the GPU (`k_topk16`,
   4-split across 60 threadgroups), and scoring the `Q8_0` selector with ARM NEON cuts a draft
-  from 13–15 ms to **6.2 ms**. A 64K-bucket 2-way 4-gram index over the active context extends
-  high-confidence depth-15 DFlash leaves out to depth 31, grafts ≥ 8-token suffix matches, and
-  skips the 6.2 ms draft altogether on verbatim multi-line code copies.
-- **Breaking the 1,100 tok/s FP16 prompt ceiling with Metal 4.1 INT8 (~120 TOPS).** FP16
-  `matmul2d` tops out near 50 TFLOPS (~1,000 tok/s ceiling on 50.3 GFLOP/token, minus 300 ms of
-  weight expansion). Compiling for Metal 4.1 unlocks `128 × 128` 8-SIMD-group `int8 × int8 ->
-  int32` Neural Accelerator GEMMs (`k_gemm_i8`, `k_gemm_i8_h`) at **~120 TOPS**. A 2-pass
-  orthogonal Butterfly-Hadamard rotation (`B × 128` slices of width `D = 6,656` or `DQ = 4,096`)
-  suppresses activation and weight outliers across all 52 blocks (`KL = 0.0017–0.0039`, 48/48
-  greedy tokens identical), fused directly into `k_resnorm_q8`, `k_quant_h_q8`, and `k_act_q8`
-  to reach **2,010–2,060 tok/s** on 2K–4K batches (`--low-mem` retains the FP16 expansion path).
+  from 9–10 ms to 7–8 ms. 400 greedy tokens came out the same with the 4-bit drafter as with the
+  8-bit one (`MG_DRAFT_Q8=1`), in 54 passes against 52. A 64K-bucket 2-way 4-gram index over the
+  active context extends high-confidence depth-15 DFlash leaves out to depth 31, grafts ≥ 8-token
+  suffix matches, and skips the draft altogether on verbatim multi-line code copies: 300 tokens
+  copied from an 11K-token file take about 10 passes, 400–510 tok/s against 230–290 without the
+  index (`MG_LOOKUP=0`).
+- **Prompts in 8 bits with Metal 4.1.** FP16 `matmul2d` tops out near 50 TFLOPS: a ceiling of
+  about 1,000 tok/s at 50.3 GFLOP per token, less the time to expand the weights (measured:
+  690–780 tok/s in the test tool, 660–960 through the server in v0.1.0). Metal 4.1 (macOS 27)
+  adds an `int8 × int8 -> int32` matmul, used here in `128 × 128` tiles with 8 SIMD groups
+  (`k_gemm_i8`, `k_gemm_i8_h`), that runs at over 100 TOPS. Weights and activations are rotated
+  with a 2-pass butterfly Hadamard transform (`B × 128` slices of width `D = 6,656` or
+  `DQ = 4,096`) to spread their outliers before rounding; the activation side is fused into
+  `k_resnorm_q8`, `k_quant_h_q8` and `k_act_q8`, the weight side is done once at load and kept
+  (25 GB). Prompts run at 2,000–2,090 tok/s at 2K tokens, 1,760–1,790 at 11K and 1,560–1,600 at
+  30K. The price is accuracy, see [Validation](#validation-against-llamacpp): logits 2.4–3.7%
+  RMS from llama.cpp's instead of 0.4–0.8%. It is on by default on Macs with 80 GB or more;
+  `--low-mem` keeps the FP16 path.
 
 Selector confidence against what happened (400 greedy tokens, all 15 drafts verified): drafts
 with confidence above 0.9 were right 98% of the time, 0.8–0.9: 79%, 0.5–0.8: about 58%,
@@ -98,9 +113,15 @@ Things measured and dropped or fixed on the way:
 - After a rejected draft, reusing what the previous draft said about the later positions instead
   of drafting again (saving the 9 ms) made generation 3–20% slower: those predictions are much
   worse than their probabilities claim once the text has left the drafted path.
-- Prompt lookup (proposing what followed the last occurrence of the current tokens) would have
-  raised accepted tokens per pass by at most 3% on code-editing requests; the drafter already
-  copies well.
+- Prompt lookup (proposing what followed the last occurrence of the current tokens) on its own
+  raised accepted tokens per pass by at most 3% on code-editing requests, because the drafter
+  already copies well, and was first dropped. It is in the tree now for a different reason: a
+  copy can be followed past the drafter's 15 positions, and while it holds no draft is needed.
+  On the benchmark requests it adds little; when the model reproduces a long stretch of its
+  context it is the difference between 90–150 and 400–500 tok/s.
+- Bounds tests on the matmul primitive's tensors (`is_valid_element()` on each index in `d_mm8` /
+  `d_mm4`) cost 4 ms per pass in the 24-row kernels. The kernels clamp the indices instead, which
+  costs nothing measurable, and bound the tensor's capacity by the size of their own arrays.
 
 ## How the engine works
 
@@ -133,12 +154,21 @@ Two paths share the weights and the attention cache (`src/engine.mm`, `src/kerne
    simply overwritten. Turns of ≤ 32 new tokens run in a single generation pass; 33+ tokens use
    `forward_batch`.
 
-Start-up builds every pipeline, measures passes of 1, 2, 4, 6, 8 and 16 tokens with both kernels
-and one draft, and prints the table with `--verbose` (`*` marks sizes that use `d_mm8`).
+Start-up builds every pipeline, then at position 2,048 of a made-up prompt measures passes of 1,
+2, 8, 16, 24 and 32 tokens (with both kernels where the plain one could win) and one draft, and
+prints the table with `--verbose` (`*` marks sizes that use the matmul kernels). The sizes in
+between are filled in as steps, since a pass costs what its bucket costs.
+
+The attention caches are four buffers that grow by doubling, up to `--ctx` plus the space a batch
+and a pass need; a context that would need a buffer larger than Metal allows on the machine is
+refused with a message to lower `--ctx`. Dimensions the kernels take for granted (widths that are
+multiples of 128, an FFN that is a whole multiple of the width) are checked when the file is
+loaded.
 
 Debugging aids, all environment variables: `MG_PROF=1` (stage times, `2` for per-kernel in
 passes), `MG_STATS=1` (every draft's confidence and fate), `MG_DUMP=FILE` (activations of prompt
-batches for `build/cmp_dump`), `MG_MM8=0/1` (never / always use the integer matmul), `MG_TILED=0` (store 8-bit rows untiled),
+batches for `build/cmp_dump`; full-precision prompts only), `MG_LOW_MEM=1` (same as `--low-mem`),
+`MG_LOOKUP=0` (no context lookup), `MG_DRAFT_Q8=1` (keep the drafter in 8 bits), `MG_MM8=0/1` (never / always use the integer matmul), `MG_TILED=0` (store 8-bit rows untiled),
 `MG_DRAFT_BIAS=x` (scale the drafter's probabilities), `MG_TREE=0` (verify the best chain only),
 `MG_TREE_DRY=1` (report how many tokens a chain and trees of 15, 31 and 63 nodes would have had
 accepted).
@@ -160,22 +190,31 @@ accepted).
 
 - **Activations:** on a 51-token prompt every block's output matches llama.cpp's to 0.03–0.11%
   RMS (`MG_DUMP` + `ref/tools/ref_dump`).
-- **Logits and greedy text**, llama.cpp without a drafter and with a full-precision cache:
+- **Logits and greedy text**, llama.cpp without a drafter and with a full-precision cache.
+  Logit RMS difference (KL divergence) after the prompt, with prompts at full precision
+  (`--low-mem`) and in 8 bits (the default on ≥ 80 GB):
 
-  | File, prompt | Logit RMS difference | Greedy tokens identical |
-  |---|---|---|
-  | Q8_0, 51 tokens | 0.04% | 48 of 48 |
-  | Q8_0, 2,035 tokens | 0.6% | 48 of 48 |
-  | Q4_K_XL, 2,035 tokens | 0.4% | 48 of 48 |
-  | UD-IQ2_XXS, 2,035 tokens | 0.8% | 48 of 48 |
+  | File, prompt | Full precision | 8-bit prompt | Greedy tokens identical |
+  |---|---|---|---|
+  | Q8_0, 51 tokens | 0.04% (0.0000006) | 1.4% (0.0008) | 48 of 48 |
+  | Q8_0, 2,035 tokens | 0.6% (0.00008) | 2.4% (0.0039) | 48 of 48 |
+  | Q4_K_XL, 2,035 tokens | 0.4% (0.00005) | 2.5% (0.0017) | 48 of 48 |
+  | UD-IQ2_XXS, 2,035 tokens | 0.8% (0.0003) | 3.7% (0.043) | 48 of 48 |
 
-  The Q8_0 runs give the same 48 tokens with and without the drafter and with either kernel.
-- **Tree drafting:** 400 greedy tokens after the 2,035-token prompt (Q4_K_XL) are identical with
-  the tree, with the chain only, and without a drafter.
-- **Consistency at 30K tokens:** the same 32 greedy tokens whether the last tokens of the prompt
-  went through a batch or through passes, and with or without the drafter.
+  The 48 tokens are the same on both paths.
+- **8-bit prompts against full precision, longer runs (Q8_0):** 400 greedy tokens after the
+  2,035-token prompt are the same for 80 tokens and differ after that; 300 greedy tokens after an
+  11K-token prompt (a copy of part of it) are identical.
+- **Tree drafting and lookup:** with prompts at full precision, 400 greedy tokens after the
+  2,035-token prompt and 300 after the 11K-token one (Q4_K_XL) are identical with and without the
+  drafter.
+- **Consistency at 30K tokens** (v0.1.0): the same 32 greedy tokens whether the last tokens of
+  the prompt went through a batch or through passes, and with or without the drafter.
 - **Prompt cache** (`mg-test --cachetest`): after generating, re-sending, extending and editing
-  a 2K prompt, logits equal those of a fresh run to 0.05% RMS.
+  a 2K prompt, logits equal those of a fresh run to 0.03–0.13% RMS at full precision. With 8-bit
+  prompts they differ by 0.7–1.6% in most cases, 4.1% in one (Q8_0, going back deep) and 10.5% in
+  another (Q4_K_XL, extending; KL 0.0003): cached and new parts of the prompt have then gone
+  through different arithmetic. The most likely token was the same in every case.
 - **The drafter was not compared with llama.cpp's implementation directly.** Its first proposal
   is accepted about 90% of the time on greedy text, and llama.cpp reports 46–84% acceptance over
   its drafts on the benchmark requests; drafts never change the output either way.
@@ -186,4 +225,4 @@ accepted).
   0.05–0.2% through block 28; final embeddings differ by 1–5% RMS for most images and 23% for one,
   as much as llama.cpp's CPU and GPU backends differ from each other (see the README).
 - **End to end:** chat, streaming, a tool-call round trip and an image description were run by
-  hand against the real model.
+  hand against the real model; the image description again on both prompt paths.
