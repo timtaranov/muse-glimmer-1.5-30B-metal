@@ -8,6 +8,7 @@
 #include "gguf.h"
 #include "vision.h"
 
+#include <Accelerate/Accelerate.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -21,6 +22,13 @@
 #include <unistd.h>
 
 static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+static inline int argmax_f32(const float * l, int nv) {
+    float mx = 0;
+    vDSP_Length idx = 0;
+    vDSP_maxvi(l, 1, &mx, &idx, (vDSP_Length) nv);
+    return (int) idx;
+}
 
 static void compare(const float * a, const float * b, int n, const char * what) {
     double maxd = 0, sum2 = 0, ref2 = 0;
@@ -36,7 +44,7 @@ static void compare(const float * a, const float * b, int n, const char * what) 
 
 int main(int argc, char ** argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s model.gguf tokens.txt [--ref f] [--greedy n] [--batch n] [--repeat n] [--split k]\n", argv[0]); return 1; }
-    std::string ref; int greedy = 0, batch = 4096, repeat = 1, split = 0; bool verbose = false, cachetest = false, passbench = false; int passmax = 16; std::string tfdump, tfref; int tfn = 64; int aftergen = -1, sleepms = 0, draft = 15, nsample = 0; unsigned seed = 1; std::string draftPath, mtmdRef, mmproj; std::vector<std::string> images; std::vector<int> imgNx;
+    std::string ref; int greedy = 0, batch = 4096, repeat = 1, split = 0; bool verbose = false, lowmem = false, cachetest = false, passbench = false; int passmax = 32; std::string tfdump, tfref; int tfn = 64; int aftergen = -1, sleepms = 0, draft = 31, nsample = 0; unsigned seed = 1; std::string draftPath, mtmdRef, mmproj; std::vector<std::string> images; std::vector<int> imgNx;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--ref") ref = argv[++i];
@@ -45,6 +53,8 @@ int main(int argc, char ** argv) {
         else if (a == "--repeat") repeat = atoi(argv[++i]);
         else if (a == "--split") split = atoi(argv[++i]);
         else if (a == "-v") verbose = true;
+        else if (a == "--low-mem") lowmem = true;
+        else if (a == "--prof") setenv("MG_PROF", argv[++i], 1);
         else if (a == "--cachetest") cachetest = true;
         else if (a == "--passbench") passbench = true;
         else if (a == "--passmax") passmax = atoi(argv[++i]);
@@ -65,7 +75,7 @@ int main(int argc, char ** argv) {
     std::vector<int32_t> toks; { std::ifstream f(argv[2]); long long t; while (f >> t) toks.push_back((int32_t) t); }
     try {
         mg::GGUF gguf(argv[1]);
-        mg::EngineOptions opt; opt.batch = batch; opt.verbose = verbose; opt.draft = draft; opt.draft_model = draftPath;
+        mg::EngineOptions opt; opt.batch = batch; opt.verbose = verbose; opt.low_mem = lowmem; opt.draft = draft; opt.draft_model = draftPath;
         double t0 = now_s();
         auto eng = mg::Engine::create(gguf, opt);
         printf("load: %.2fs, %zu prompt tokens\n", now_s() - t0, toks.size());
@@ -267,8 +277,15 @@ int main(int argc, char ** argv) {
             int n = 0;
             for (; n < nsample; ++n) {
                 const float * l = eng->logits();
-                std::vector<int> idx(nv); std::iota(idx.begin(), idx.end(), 0);
-                std::partial_sort(idx.begin(), idx.begin() + 20, idx.end(), [&](int a, int b) { return l[a] > l[b]; });
+                int idx[20]; float topv[20]; int cnt = 0, minAt = 0; float thr = -INFINITY;
+                for (int t = 0; t < nv; ++t) {
+                    const float v = l[t];
+                    if (cnt == 20 && !(v > thr)) continue;
+                    if (cnt < 20) { idx[cnt] = t; topv[cnt] = v; ++cnt; }
+                    else { idx[minAt] = t; topv[minAt] = v; }
+                    if (cnt == 20) { minAt = 0; for (int k = 1; k < 20; ++k) if (topv[k] < topv[minAt]) minAt = k; thr = topv[minAt]; }
+                }
+                std::sort(idx, idx + 20, [&](int a, int b) { return l[a] != l[b] ? l[a] > l[b] : a < b; });
                 double p[20], z = 0;
                 for (int i = 0; i < 20; ++i) { p[i] = exp((double) l[idx[i]] - l[idx[0]]); z += p[i]; }
                 int keep = 0; double c = 0;
@@ -288,7 +305,7 @@ int main(int argc, char ** argv) {
             t0 = now_s();
             for (int g = 0; g < greedy; ++g) {
                 const float * l = eng->logits();
-                int best = (int) (std::max_element(l, l + nv) - l);
+                int best = argmax_f32(l, nv);
                 gen.push_back(best);
                 eng->append(best);
             }

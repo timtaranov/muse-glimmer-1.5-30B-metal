@@ -42,6 +42,9 @@
 #include <unistd.h>
 #include <vector>
 #include <queue>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "kernels_metal.h"   // generated: kernels_metal_src[] / kernels_metal_src_len
 
@@ -64,14 +67,19 @@ double now_s() {
 struct XArgs { uint32_t rows, K, dstRow0, dstStep; };
 struct GemmArgs { uint32_t N, M, K, ldb, ldc, pad0, pad1, pad2; };
 struct GemmSArgs { uint32_t N, M, K, ldb, ldc, k0, ks, acc; };
+struct GemmI8Args { uint32_t N, M, K, ldc, k0, ks, nb, acc; };
+struct QuantHQ8Args { uint32_t N, K, KS, pad; };
 struct NormArgs { uint32_t N; float eps; uint32_t addMode; float eps2; uint32_t wantF, ldo, tapLd, pad; };
 struct ActArgs { uint32_t N, pad0, pad1, pad2; };
 struct CapArgs { uint32_t n; float scale, cap; uint32_t pad; };
 struct APrepArgs { uint32_t N, pos0, ldp, u0, qOff, kOff, vOff, nKV, rope; float qscale, eps; uint32_t pad; };
 struct AttnArgs { uint32_t N, pos0, ldp, gateOff, nKV, win, pad0, pad1; };
 struct DAttnArgs { uint32_t pos0, nChunks, chunkKeys, kBase, nKV, win, causal, ldp, ldo, gateOff, hasGate, tree; };
-struct MvArgs { uint32_t K, ldx, ldy, pad; };
+struct MvArgs { uint32_t K, ldx, ldy, Bn; };
 struct ConvArgs { uint32_t N, side, group, kernel, ldd, ldo, wantH, wantF; };
+struct TopKArgs { uint32_t vocab, K, pad0, pad1; };
+struct CompactMove { uint32_t srcPos, dstPos; };
+struct CompactHdr { uint32_t nMoves, width, layerStride, pad; CompactMove mv[32]; };
 
 struct B {
     id<MTLBuffer> buf;
@@ -80,11 +88,122 @@ struct B {
 };
 
 #ifndef MG_BMAX
-#define MG_BMAX 16
+#define MG_BMAX 32
 #endif
 const int BMAX = MG_BMAX;  // max tokens per generation pass
 const int CHUNK_KEYS = 1024;
 const float POST_EPS = 1e-8f;   // epsilon of the norms after attention and after the FFN
+
+static inline const char * mm_kname(bool n4, int Bn) {
+    if (Bn <= 8) return n4 ? "d_mm4_8" : "d_mm8_8";
+    if (Bn <= 16) return n4 ? "d_mm4_16" : "d_mm8_16";
+    if (Bn <= 24) return n4 ? "d_mm4_24" : "d_mm8_24";
+    return n4 ? "d_mm4_32" : "d_mm8_32";
+}
+
+// ---- Host-side 2-pass Butterfly-Hadamard INT8 quantizer (bit-exact match to kernels.metal) ----------
+static inline float rad_sign_cpu(uint32_t idx, uint32_t salt) {
+    uint32_t h = (idx ^ salt) * 2654435761u;
+    h ^= h >> 16;
+    return (h & 1u) ? -1.0f : 1.0f;
+}
+
+static inline void fwht128_cpu(float * v) {
+    for (int i = 0; i < 128; i += 4) {
+        const float a0 = v[i] + v[i + 1], a1 = v[i] - v[i + 1];
+        const float a2 = v[i + 2] + v[i + 3], a3 = v[i + 2] - v[i + 3];
+        v[i] = a0 + a2; v[i + 1] = a1 + a3; v[i + 2] = a0 - a2; v[i + 3] = a1 - a3;
+    }
+    for (int h = 4; h < 128; h <<= 1)
+        for (int i = 0; i < 128; i += h << 1)
+            for (int j = i; j < i + h; ++j) {
+                const float p = v[j], q = v[j + h];
+                v[j] = p + q; v[j + h] = p - q;
+            }
+    const float sc = 0.08838834764831845f; // 1 / sqrt(128)
+    for (int i = 0; i < 128; ++i) v[i] *= sc;
+}
+
+static inline void had2_quant_slice_cpu(const float * in, uint32_t KS, int8_t * out_q, float * out_sc, float * t1, float * t2) {
+    const uint32_t B = KS / 128;
+    for (uint32_t b = 0; b < B; ++b) {
+        for (uint32_t j = 0; j < 128; ++j) t1[b * 128 + j] = in[b * 128 + j] * rad_sign_cpu(b * 128 + j, 0u);
+        fwht128_cpu(t1 + b * 128);
+    }
+    for (uint32_t b = 0; b < B; ++b)
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            const uint32_t bp = (b + 17u * lane) % B;
+            memcpy(t2 + bp * 128 + lane * 4, t1 + b * 128 + lane * 4, 16);
+        }
+    float mx = 0.0f;
+    for (uint32_t b = 0; b < B; ++b) {
+        for (uint32_t j = 0; j < 128; ++j) t2[b * 128 + j] *= rad_sign_cpu(b * 128 + j, 0x9E3779B9u);
+        fwht128_cpu(t2 + b * 128);
+        for (uint32_t j = 0; j < 128; ++j) mx = std::max(mx, fabsf(t2[b * 128 + j]));
+    }
+    const float sc = mx * (1.0f / 127.0f);
+    const float inv = mx > 0.0f ? (127.0f / mx) : 0.0f;
+    *out_sc = sc;
+    for (uint32_t i = 0; i < KS; ++i)
+        out_q[i] = (int8_t) std::max(-127.0f, std::min(127.0f, nearbyintf(t2[i] * inv)));
+}
+
+static inline void sel_decode_mul_q8(const uint8_t * src, size_t tok, int R, const float * gate, float * pv) {
+    const int nb = R / 32;
+    const uint8_t * blk = src + tok * (size_t) nb * 34;
+#if defined(__aarch64__)
+    for (int b = 0; b < nb; ++b, blk += 34) {
+        const float32x4_t vd = vdupq_n_f32(half_at(blk));
+        const int8_t * q = (const int8_t *) (blk + 2);
+        for (int g = 0; g < 32; g += 8) {
+            const int8x8_t q8 = vld1_s8(q + g);
+            const int16x8_t q16 = vmovl_s8(q8);
+            const float32x4_t f0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16))), vd);
+            const float32x4_t f1 = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(q16)), vd);
+            vst1q_f32(pv + b * 32 + g, vmulq_f32(f0, vld1q_f32(gate + b * 32 + g)));
+            vst1q_f32(pv + b * 32 + g + 4, vmulq_f32(f1, vld1q_f32(gate + b * 32 + g + 4)));
+        }
+    }
+#else
+    for (int b = 0; b < nb; ++b, blk += 34) {
+        const float d = half_at(blk);
+        const int8_t * q = (const int8_t *) (blk + 2);
+        for (int k = 0; k < 32; ++k) pv[b * 32 + k] = d * (float) q[k] * gate[b * 32 + k];
+    }
+#endif
+}
+
+static inline float sel_dot_q8(const uint8_t * src, size_t tok, int R, const float * pv) {
+    const int nb = R / 32;
+    const uint8_t * blk = src + tok * (size_t) nb * 34;
+#if defined(__aarch64__)
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+    for (int b = 0; b < nb; ++b, blk += 34) {
+        const float d = half_at(blk);
+        const int8_t * q = (const int8_t *) (blk + 2);
+        float32x4_t s0 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f);
+        for (int g = 0; g < 32; g += 8) {
+            const int16x8_t q16 = vmovl_s8(vld1_s8(q + g));
+            s0 = vfmaq_f32(s0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16))), vld1q_f32(pv + b * 32 + g));
+            s1 = vfmaq_f32(s1, vcvtq_f32_s32(vmovl_high_s16(q16)), vld1q_f32(pv + b * 32 + g + 4));
+        }
+        const float32x4_t vd = vdupq_n_f32(d);
+        acc0 = vfmaq_f32(acc0, s0, vd);
+        acc1 = vfmaq_f32(acc1, s1, vd);
+    }
+    return vaddvq_f32(vaddq_f32(acc0, acc1));
+#else
+    float sum = 0.0f;
+    for (int b = 0; b < nb; ++b, blk += 34) {
+        const float d = half_at(blk);
+        const int8_t * q = (const int8_t *) (blk + 2);
+        float bs = 0.0f;
+        for (int k = 0; k < 32; ++k) bs += (float) q[k] * pv[b * 32 + k];
+        sum += d * bs;
+    }
+    return sum;
+#endif
+}
 
 // ---- model description -----------------------------------------------------------------------------
 struct HParams {
@@ -113,11 +232,18 @@ struct Mat {
     uint32_t rows = 0, K = 0;
 };
 
+struct PMat {
+    id<MTLBuffer> q;
+    id<MTLBuffer> sc;
+    uint32_t rows = 0, K = 0, ks = 0, nb = 0;
+};
+
 struct LayerW {
     bool swa = false;
     Mat IN;                          // [q | gate | k | v] x D        (drafter: [q | k | v])
-    Mat OUT, G, U, DN;               // output projection, FFN gate / up / down
+    Mat OUT, GU, DN;                 // output projection, FFN [gate | up], FFN down
     Mat CA, CF;                      // drafter: projections to the convolution coefficients (attention, FFN)
+    PMat pIN, pOUT, pGU, pDN;        // Hadamard-rotated INT8 prefill matrices (fastPrefill)
     id<MTLBuffer> small;             // f32 parameters, element offsets below
     size_t oN1 = 0, oPA = 0, oN2 = 0, oPF = 0, oQN = 0, oKN = 0, oCA = 0, oCF = 0;
 };
@@ -152,7 +278,7 @@ private:
     void alloc_state();
     id<MTLBuffer> new_buf(size_t bytes, bool touch = false);
     id<MTLComputePipelineState> pipe(const char * name, int fcB = -1, int fcMode = 0, int fcFmt = 0);
-    Mat load_mat(const std::vector<const GGTensor *> & ts, uint32_t K);
+    Mat load_mat(const std::vector<const GGTensor *> & ts, uint32_t K, PMat * outP = nullptr, uint32_t pKs = 0, bool force4 = false);
     id<MTLBuffer> expand_copy(const Mat & M);
 
     // ---- dispatch helpers
@@ -166,6 +292,7 @@ private:
     void threads(const char * name, const T & args, std::initializer_list<B> bufs, size_t tx, size_t ty);
     void gemm(B bB, B bA, B bC, uint32_t N, uint32_t M, uint32_t K, uint32_t ldb, uint32_t ldc);
     void gemm_sliced(B bB, B bA, B bC, uint32_t N, uint32_t M, uint32_t K, uint32_t ldc, uint32_t slice);
+    void gemm_i8(const PMat & W, B xQ, B xS, B bC, uint32_t N, uint32_t ldc, bool halfOut = false);
     int AQ = 32, AC = 128, ANSG = 4;   // attention tile: query rows, keys, SIMD groups (kernels.metal)
     int mvr = 2;                        // weight rows per SIMD group of the generation mat-vec (kernels.metal MVR)
     int m8t = 64;                       // rows per tile of the tiled formats
@@ -184,11 +311,11 @@ private:
     std::map<int, Image> images;
     void expand(const Mat & M, id<MTLBuffer> dst, size_t dstOff, uint32_t row0 = 0, uint32_t step = 1);
     void dequant(const LayerW & L, id<MTLBuffer> dst);
-    void resnorm(int N, B cur, int addMode, B add, B w2, B w, float eps, B outH, uint32_t ldo, B outF = B(nil), B tap = B(nil), uint32_t tapLd = 0);
+    void resnorm(int N, B cur, int addMode, B add, B w2, B w, float eps, B outH, uint32_t ldo, B outF = B(nil), B tap = B(nil), uint32_t tapLd = 0, bool emitXS = false);
     void forward_batch(const int32_t * toks, int N, int pos0, bool wantLogits);
     // generation
-    void mv(int Bn, int mode, const Mat & W, B x, uint32_t ldx, B y, uint32_t ldy, id<MTLBuffer> gate = nil);
-    void dec_attention(int nKV, id<MTLBuffer> K, id<MTLBuffer> V, int Bn, int pos0, B P, uint32_t ldp, bool hasGate, uint32_t gateOff,
+    void mv(int Bn, int mode, const Mat & W, B x, uint32_t ldx, B y, uint32_t ldy, id<MTLBuffer> gate = nil, bool xsReady = false);
+    void dec_attention(int nKV, B K, B V, int Bn, int pos0, B P, uint32_t ldp, bool hasGate, uint32_t gateOff,
                        int win, bool causal, B outH, uint32_t ldo, bool tree = false);
     void run_pass(const int32_t * toks, int Bn, int pos, const int * parent = nullptr);
     void compact();
@@ -217,16 +344,17 @@ private:
     void prof_report(const char * what, int n);
     // debugging aid (MG_DUMP=FILE): activations of prompt batches as records for tools/cmp_dump
     FILE * dumpF = nullptr;
-    void dump(const std::string & name, id<MTLBuffer> buf, size_t rows, size_t cols, size_t ld, bool isHalf) {
+    void dump(const std::string & name, id<MTLBuffer> buf, size_t rows, size_t cols, size_t ld, bool isHalf, size_t byteOff = 0) {
         if (!dumpF) return;
         flush(true);
         const int32_t nl = (int32_t) name.size(), nd = 2;
         const int64_t d[4] = {(int64_t) cols, (int64_t) rows, 1, 1};
         fwrite(&nl, 4, 1, dumpF); fwrite(name.data(), 1, nl, dumpF); fwrite(&nd, 4, 1, dumpF); fwrite(d, 8, 4, dumpF);
         std::vector<float> row(cols);
+        const char * base = (const char *) buf.contents + byteOff;
         for (size_t r = 0; r < rows; ++r) {
-            if (isHalf) { const __fp16 * h = (const __fp16 *) buf.contents + r * ld; for (size_t i = 0; i < cols; ++i) row[i] = h[i]; }
-            else memcpy(row.data(), (const float *) buf.contents + r * ld, cols * 4);
+            if (isHalf) { const __fp16 * h = (const __fp16 *) base + r * ld; for (size_t i = 0; i < cols; ++i) row[i] = h[i]; }
+            else memcpy(row.data(), (const float *) base + r * ld, cols * 4);
             fwrite(row.data(), 4, cols, dumpF);
         }
         fflush(dumpF);
@@ -267,23 +395,43 @@ private:
     uint32_t dDKV = 0, dAIN = 0, dKVALL = 0, FD = 0, NCO = 0, PW = 0;   // drafter: KV width, [q|k|v] rows, k/v rows of all layers, feature width, conv coefficients; P row width
 
     // weights
+    bool fastPrefill = false;
+    bool draft4 = true;
     std::vector<LayerW> layers;
-    Mat head;
+    Mat head, dHead;
     id<MTLBuffer> bOutNorm;
-    id<MTLBuffer> bWf;               // FP16 scratch: [IN | OUT | GU | DN] of the layer being processed
+    id<MTLBuffer> bWf;               // FP16 scratch (--low-mem / MG_DUMP): [IN | OUT | GU | DN] of the layer being processed
     size_t wfIN = 0, wfOUT = 0, wfGU = 0, wfDN = 0;      // byte offsets
     // drafter weights
     std::vector<LayerW> dlayers;
     Mat dFC, dKV, dSel;              // feature fusion [D x FD], k|v rows of all layers [dKVALL x D], selector gate [rank x D]
-    id<MTLBuffer> dFCh, dKVh;        // FP16 copies of dFC and dKV for prompt processing
+    PMat pDFC, pDKV;                 // Hadamard-rotated INT8 prefill copies of dFC and dKV
+    id<MTLBuffer> dFCh, dKVh;        // FP16 copies of dFC and dKV for --low-mem prompt processing
     id<MTLBuffer> bDNorms;           // drafter: encoder norm, output norm
     std::vector<int> tapOf;          // per target layer: index among the drafter's taps, or -1
 
-    // attention caches: one row of keys and one of values per position
+    // attention caches: unified [nLayers, kvCap, width] half buffers (4 allocations instead of 114, enabling GPU k_compact)
     int kvCap = 0;
-    std::vector<id<MTLBuffer>> kvK, kvV;     // per layer
-    std::vector<id<MTLBuffer>> dkK, dkV;     // per drafter layer
+    id<MTLBuffer> bKVK, bKVV;
+    id<MTLBuffer> bDKK, bDKV;
+    B kv_k(int l) const { return B(bKVK, (size_t) l * kvCap * DKV * 2); }
+    B kv_v(int l) const { return B(bKVV, (size_t) l * kvCap * DKV * 2); }
+    B dk_k(int l) const { return B(bDKK, (size_t) l * kvCap * dDKV * 2); }
+    B dk_v(int l) const { return B(bDKV, (size_t) l * kvCap * dDKV * 2); }
     std::vector<int32_t> seq;
+
+    // Context 4-gram index for zero-cost coding suffix lookup & DFlash tree grafting
+    static constexpr int NG_BUCKETS = 1 << 16;
+    int32_t ngTab[NG_BUCKETS][2];
+    int ngIndexed = 0;
+    int lastPassAcc = 0, curPassAcc = 0;
+    bool lookupOn = true;
+    static uint32_t ng_hash(int32_t a, int32_t b, int32_t c, int32_t d) {
+        uint32_t h = (uint32_t) a * 2654435761u ^ (uint32_t) b * 2246822519u ^ (uint32_t) c * 3266489917u ^ (uint32_t) d * 668265263u;
+        return (h ^ (h >> 16)) & (NG_BUCKETS - 1);
+    }
+    void ng_advance();
+    int ng_lookup(const int32_t * tail, int tailLen, int maxPos, int * outLen) const;
 
     // speculation: the last pass evaluated passN tokens starting at position passPos
     int passPos = 0, passN = 0, curRow = 0;
@@ -308,10 +456,11 @@ private:
 
     // scratch
     int NB_ = 0;
-    id<MTLBuffer> bCur, bXh, bP, bOh, bA, bH, bAct, bQG, bRope, bFeat, bLogits, bDummy;
-    id<MTLBuffer> bDCur, bDXh, bDAct, bDP, bDA, bDQG, bDRope, bDG, bDFeat, bPart;
-    id<MTLBuffer> bDU, bXS;
-    id<MTLBuffer> bBXf, bBA, bBDyn, bBGate, bBLogits;
+    id<MTLBuffer> bCur, bXh, bP, bOh, bA, bH, bAct, bQG, bRope, bRope2, bFeat, bLogits, bDummy;
+    id<MTLBuffer> bXQ, bXSPf, bFeatQ;
+    id<MTLBuffer> bDCur, bDXh, bDAct, bDP, bDA, bDQG, bDRope, bDRope2, bDGU, bDFeat, bPart;
+    id<MTLBuffer> bXS;
+    id<MTLBuffer> bBXf, bBA, bBDyn, bBGate, bBLogits, bTopIdx, bTopVal;
     int partChunks = 0;
 };
 
@@ -448,6 +597,25 @@ void EngineImpl::gemm_sliced(B bB, B bA, B bC, uint32_t N, uint32_t M, uint32_t 
     }
 }
 
+void EngineImpl::gemm_i8(const PMat & W, B xQ, B xS, B bC, uint32_t N, uint32_t ldc, bool halfOut) {
+    const size_t gx = (W.rows + 127) / 128;
+    if (N <= 64) {
+        const char * kn = N <= 32 ? (halfOut ? "k_gemm_i8_h32" : "k_gemm_i8_32")
+                                  : (halfOut ? "k_gemm_i8_h64" : "k_gemm_i8_64");
+        for (uint32_t u = 0; u < W.nb; ++u) {
+            GemmI8Args a{N, W.rows, W.K, ldc, u * W.ks, W.ks, W.nb, u > 0 ? 1u : 0u};
+            groups(kn, a, {xQ, xS, B(W.q), B(W.sc), bC}, gx, 1, 128);
+        }
+        return;
+    }
+    const size_t gy = (N + 127) / 128;
+    const char * kn = halfOut ? "k_gemm_i8_h" : "k_gemm_i8";
+    for (uint32_t u = 0; u < W.nb; ++u) {
+        GemmI8Args a{N, W.rows, W.K, ldc, u * W.ks, W.ks, W.nb, u > 0 ? 1u : 0u};
+        groups(kn, a, {xQ, xS, B(W.q), B(W.sc), bC}, gx, gy, 256);
+    }
+}
+
 // ----------------------------------------------------------------------------------------------------
 void EngineImpl::load_hparams(const GGUF & g) {
     const std::string arch = g.str("general.architecture");
@@ -522,7 +690,7 @@ void EngineImpl::load_hparams(const GGUF & g) {
 void EngineImpl::build_library() {
     NSString * src = [[NSString alloc] initWithBytes:kernels_metal_src length:kernels_metal_src_len encoding:NSUTF8StringEncoding];
     MTLCompileOptions * o = [MTLCompileOptions new];
-    o.languageVersion = MTLLanguageVersion4_0;
+    o.languageVersion = (MTLLanguageVersion)((4 << 16) | 1);
     o.preprocessorMacros = @{
         @"D": @(hp.D), @"FF": @(hp.FF), @"NH": @(hp.NH), @"DH": @(hp.DH),
         @"AQ": @(AQ), @"AC": @(AC), @"ANSG": @(ANSG), @"MVR": @(mvr), @"M8SG": @(m8sg), @"M8T": @(m8t), @"BMAX": @(BMAX),
@@ -534,17 +702,18 @@ void EngineImpl::build_library() {
 
 // ----------------------------------------------------------------------------------------------------
 // Load the rows of several tensors (all K wide) as one matrix; adjacent tensors of one format share a segment.
-Mat EngineImpl::load_mat(const std::vector<const GGTensor *> & ts, uint32_t K) {
+// Optionally builds a persistent 2-pass Hadamard-rotated INT8 prefill copy `outP` (sliced by `pKs`) in the same pass.
+Mat EngineImpl::load_mat(const std::vector<const GGTensor *> & ts, uint32_t K, PMat * outP, uint32_t pKs, bool force4) {
     Mat M;
     M.K = K;
-    struct Part { const GGTensor * t; int fmt; size_t off; };
+    struct Part { const GGTensor * t; int fmt; size_t off; uint32_t row0; };
     std::vector<Part> parts;
     size_t off = 0;
     for (const GGTensor * t : ts) {
         if (!is2d(*t) || t->dims[0] != K || K % 256 || t->dims[1] % 8)
             throw std::runtime_error("engine: unexpected shape for tensor " + t->name);
         const uint32_t rows = (uint32_t) t->dims[1];
-        int fmt = native_fmt(t->type, K, force8);
+        int fmt = (force4 && K <= FF) ? F_N4 : native_fmt(t->type, K, force8 || K > FF);
         if (fmt == F_Q8 && tiled && rows % m8t == 0) fmt = F_Q8T;
         if (fmt == F_N4 && tiled && rows % m8t == 0) fmt = F_N4L;
         if (M.segs.empty() || M.segs.back().fmt != fmt) {
@@ -554,26 +723,48 @@ Mat EngineImpl::load_mat(const std::vector<const GGTensor *> & ts, uint32_t K) {
             M.segs.push_back(sg);
         }
         M.segs.back().rows += rows;
-        parts.push_back({t, fmt, off});
+        parts.push_back({t, fmt, off, M.rows});
         off += (size_t) rows * fmt_row_bytes(fmt, K);
         fmtBytes[fmt] += (size_t) rows * fmt_row_bytes(fmt, K);
         M.rows += rows;
     }
     M.buf = new_buf(off + 65536);
     uint8_t * base = (uint8_t *) M.buf.contents;
+    int8_t * pqBase = nullptr;
+    float * psBase = nullptr;
+    uint32_t pNb = 0;
+    if (outP && pKs > 0) {
+        pNb = K / pKs;
+        outP->rows = M.rows; outP->K = K; outP->ks = pKs; outP->nb = pNb;
+        outP->q = new_buf((size_t) M.rows * K + 4096);
+        outP->sc = new_buf((size_t) M.rows * pNb * 4 + 4096);
+        pqBase = (int8_t *) outP->q.contents;
+        psBase = (float *) outP->sc.contents;
+    }
     for (const Part & pt : parts) {
         const size_t rows = pt.t->dims[1], rowB = fmt_row_bytes(pt.fmt, K), per = 16;
         const uint8_t * src = pt.t->data;
-        const uint32_t type = pt.t->type;
+        const uint32_t type = pt.t->type, row0 = pt.row0;
         const int fmt = pt.fmt;
         uint8_t * dst = base + pt.off;
         dispatch_apply((rows + per - 1) / per, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ci) {
-            std::vector<float> tmp(K);
+            std::vector<float> tmp(K), t1(pqBase ? pKs : 0), t2(pqBase ? pKs : 0);
             std::vector<uint8_t> rowbuf(fmt == F_Q8T || fmt == F_N4L ? rowB : 0);
             for (size_t r = ci * per; r < std::min(rows, (ci + 1) * per); ++r) {
+                if (pqBase) {
+                    dequant_range(type, src, r * K, (r + 1) * K, tmp.data());
+                    const size_t gr = (size_t) row0 + r;
+                    for (uint32_t u = 0; u < pNb; ++u) {
+                        had2_quant_slice_cpu(tmp.data() + (size_t) u * pKs, pKs,
+                                             pqBase + gr * K + (size_t) u * pKs,
+                                             psBase + gr * pNb + u,
+                                             t1.data(), t2.data());
+                    }
+                }
                 if (fmt == F_N4L) {
                     // tiled 4-bit: per unit {64 x (a, b), 64 x 16 bytes}, nibbles re-packed in element order
-                    encode_row(type, src, r, K, F_N4, rowbuf.data(), tmp.data());
+                    if (pqBase && type != GG_Q4_0 && type != GG_Q4_K && type != GG_IQ3_S) encode_f32(tmp.data(), K, F_N4, rowbuf.data());
+                    else encode_row(type, src, r, K, F_N4, rowbuf.data(), tmp.data());
                     const size_t T = (size_t) m8t, ub = T * 20;
                     uint8_t * tile = dst + (r / T) * T * rowB;
                     const size_t ri = r % T, nu = K / 32;
@@ -627,6 +818,12 @@ void EngineImpl::load_weights(const GGUF & g) {
         throw std::runtime_error("engine: unsupported token embedding tensor");
     head = load_mat({&g.get("output.weight")}, D);
     check(head, hp.vocab, "output.weight");
+    if (hasDraft) {
+        if (draft4 && head.segs.size() == 1 && head.segs[0].fmt != F_N4L && tiled && (hp.vocab % m8t == 0))
+            dHead = load_mat({&g.get("output.weight")}, D, nullptr, 0, /*force4=*/true);
+        else
+            dHead = head;
+    }
     bOutNorm = new_buf(D * 4);
     copy_f32(g, "output_norm.weight", (float *) bOutNorm.contents, D);
 
@@ -645,15 +842,14 @@ void EngineImpl::load_weights(const GGUF & g) {
         copy_f32(g, p + "post_ffw_norm.weight", sm + L.oPF, D);
         copy_f32(g, p + "attn_q_norm.weight", sm + L.oQN, hp.DH);
         copy_f32(g, p + "attn_k_norm.weight", sm + L.oKN, hp.DH);
-        L.IN = load_mat({T("attn_q.weight"), T("attn_gate.weight"), T("attn_k.weight"), T("attn_v.weight")}, D);
+        L.IN = load_mat({T("attn_q.weight"), T("attn_gate.weight"), T("attn_k.weight"), T("attn_v.weight")}, D,
+                        fastPrefill ? &L.pIN : nullptr, D);
         check(L.IN, AIN, p + "attn_q/attn_gate/attn_k/attn_v");
-        L.OUT = load_mat({T("attn_output.weight")}, DQ);
+        L.OUT = load_mat({T("attn_output.weight")}, DQ, fastPrefill ? &L.pOUT : nullptr, DQ);
         check(L.OUT, D, p + "attn_output.weight");
-        L.G = load_mat({T("ffn_gate.weight")}, D);
-        L.U = load_mat({T("ffn_up.weight")}, D);
-        check(L.G, FF, p + "ffn_gate.weight");
-        check(L.U, FF, p + "ffn_up.weight");
-        L.DN = load_mat({T("ffn_down.weight")}, FF);
+        L.GU = load_mat({T("ffn_gate.weight"), T("ffn_up.weight")}, D, fastPrefill ? &L.pGU : nullptr, D);
+        check(L.GU, 2 * FF, p + "ffn_gate/ffn_up");
+        L.DN = load_mat({T("ffn_down.weight")}, FF, fastPrefill ? &L.pDN : nullptr, D); // FF = 3 * D slices!
         check(L.DN, D, p + "ffn_down.weight");
     }
 
@@ -661,12 +857,14 @@ void EngineImpl::load_weights(const GGUF & g) {
     wfOUT = wfIN + (size_t) AIN * D * 2;
     wfGU = wfOUT + (size_t) D * DQ * 2;
     wfDN = wfGU + (size_t) 2 * FF * D * 2;
-    bWf = new_buf(wfDN + (size_t) D * FF * 2 + 65536, true);
+    if (!fastPrefill || getenv("MG_DUMP"))
+        bWf = new_buf(wfDN + (size_t) D * FF * 2 + 65536, true);
     if (hasDraft) load_drafter();
     if (opt.verbose) {
         fprintf(stderr, "engine: weights loaded in %.2fs:", now_s() - t0);
         for (int f = 0; f < F_COUNT; ++f)
             if (fmtBytes[f]) fprintf(stderr, " %s %.2f GB;", fmt_name(f), (double) fmtBytes[f] / 1e9);
+        if (fastPrefill) fprintf(stderr, " prefill i8-had %.2f GB;", (double) hp.nLayers * (AIN * D + D * DQ + 3 * FF * D) / 1e9);
         fprintf(stderr, " drafter: %s\n", hasDraft ? dfile->path().c_str() : "none");
     }
 }
@@ -681,7 +879,7 @@ void EngineImpl::load_drafter() {
     auto check = [&](const Mat & M, uint32_t rows, const std::string & what) {
         if (M.rows != rows) throw std::runtime_error("engine: unexpected shape for " + what + " in the drafter");
     };
-    dFC = load_mat({&d.get("fc.weight")}, FD);
+    dFC = load_mat({&d.get("fc.weight")}, FD, fastPrefill ? &pDFC : nullptr, D);
     check(dFC, D, "fc.weight");
     dSel = load_mat({&d.get("selector_hidden.weight")}, D);
     check(dSel, dp.rank, "selector_hidden.weight");
@@ -710,61 +908,65 @@ void EngineImpl::load_drafter() {
         copy_f32(p + "attn_k_norm.weight", sm + L.oKN, hp.DH);
         copy_f32(p + "attn_conv_base", sm + L.oCA, cb);
         copy_f32(p + "ffn_conv_base", sm + L.oCF, cb);
-        L.IN = load_mat({T("attn_q.weight"), T("attn_k.weight"), T("attn_v.weight")}, D);
+        L.IN = load_mat({T("attn_q.weight"), T("attn_k.weight"), T("attn_v.weight")}, D, nullptr, 0, draft4);
         check(L.IN, dAIN, p + "attn_q/attn_k/attn_v");
         L.CA = load_mat({T("attn_conv_proj.weight")}, D);
         L.CF = load_mat({T("ffn_conv_proj.weight")}, D);
         check(L.CA, NCO, p + "attn_conv_proj.weight");
         check(L.CF, NCO, p + "ffn_conv_proj.weight");
-        L.OUT = load_mat({T("attn_output.weight")}, DQ);
+        L.OUT = load_mat({T("attn_output.weight")}, DQ, nullptr, 0, draft4);
         check(L.OUT, D, p + "attn_output.weight");
-        L.G = load_mat({T("ffn_gate.weight")}, D);
-        L.U = load_mat({T("ffn_up.weight")}, D);
-        check(L.G, FF, p + "ffn_gate.weight");
-        check(L.U, FF, p + "ffn_up.weight");
-        L.DN = load_mat({T("ffn_down.weight")}, FF);
+        L.GU = load_mat({T("ffn_gate.weight"), T("ffn_up.weight")}, D, nullptr, 0, draft4);
+        check(L.GU, 2 * FF, p + "ffn_gate/ffn_up");
+        L.DN = load_mat({T("ffn_down.weight")}, FF, nullptr, 0, draft4);
         check(L.DN, D, p + "ffn_down.weight");
         kv.push_back(T("attn_k.weight"));
         kv.push_back(T("attn_v.weight"));
     }
-    dKV = load_mat(kv, D);
+    dKV = load_mat(kv, D, fastPrefill ? &pDKV : nullptr, D);
     check(dKV, dKVALL, "attn_k/attn_v");
-    dFCh = expand_copy(dFC);
-    dKVh = expand_copy(dKV);
-    flush(true);
+    if (!fastPrefill || getenv("MG_DUMP")) {
+        dFCh = expand_copy(dFC);
+        dKVh = expand_copy(dKV);
+        flush(true);
+    }
 }
 
 void EngineImpl::alloc_state() {
-    NB_ = std::max(64, opt.batch);
+    const int effBatch = (!fastPrefill && opt.batch > 4096) ? 4096 : opt.batch;
+    NB_ = (std::max(128, effBatch) + 127) & ~127;
     const size_t N = NB_;
-    kvK.resize(hp.nLayers);
-    kvV.resize(hp.nLayers);
-    dkK.resize(dp.nLayers);
-    dkV.resize(dp.nLayers);
+    const bool needFp16Fallback = !fastPrefill || getenv("MG_DUMP");
 
     bCur = new_buf(N * D * 4, true);
-    bXh = new_buf(N * D * 2, true);
+    bXh = new_buf((N + 32) * D * 2, true);
     bP = new_buf(N * PW * 4, true);
     bOh = new_buf(N * DQ * 2, true);
     bA = new_buf(N * D * 4, true);
-    bH = new_buf(N * 2 * FF * 4, true);
-    bAct = new_buf(N * FF * 2, true);
-    bQG = new_buf(N * DQ * 2, true);
+    bH = new_buf(N * 2 * FF * (needFp16Fallback ? 4 : 2), true);
+    if (needFp16Fallback) bAct = new_buf(N * FF * 2, true);
+    if (fastPrefill) {
+        bXQ = new_buf(N * FF, true);
+        bXSPf = new_buf(N * 8 * 4, true);
+        if (hasDraft) bFeatQ = new_buf(N * FD, true);
+    }
+    bQG = new_buf((N + AQ) * DQ * 2, true);
     bRope = new_buf(N * hp.DH * 4, true);
+    if (hasDraft && dp.ropeBase != hp.ropeBase) bRope2 = new_buf(N * hp.DH * 4, true);
     if (hasDraft) bFeat = new_buf(N * FD * 2, true);
     bLogits = new_buf((size_t) BMAX * hp.vocab * 4, true);
 
     bDCur = new_buf(BMAX * D * 4, true);
-    bDXh = new_buf((size_t) BMAX * LDX * 2, true);
-    bDAct = new_buf((size_t) BMAX * FF * 2, true);
+    bDXh = new_buf((size_t) (BMAX + 8) * LDX * 2, true);
+    bDAct = new_buf((size_t) (BMAX + 8) * FF * 2, true);
     bDP = new_buf((size_t) BMAX * PW * 4, true);
     bDA = new_buf(BMAX * D * 4, true);
     bDQG = new_buf((size_t) BMAX * DQ * 2, true);
     bDRope = new_buf(BMAX * hp.DH * 4, true);
+    if (hasDraft && dp.ropeBase != hp.ropeBase) bDRope2 = new_buf(BMAX * hp.DH * 4, true);
     bTree = new_buf(BMAX * 2 * 4, true);
-    bDG = new_buf((size_t) BMAX * FF * 4, true);
-    bDU = new_buf((size_t) BMAX * FF * 4, true);
-    bXS = new_buf((size_t) BMAX * (FF / 32) * 4, true);
+    bDGU = new_buf((size_t) BMAX * 2 * FF * 4, true);
+    bXS = new_buf((size_t) (BMAX + 8) * (FF / 32) * 4, true);
     if (hasDraft) {
         bDFeat = new_buf((size_t) BMAX * FD * 2, true);
         bBXf = new_buf(BMAX * D * 4, true);
@@ -772,6 +974,8 @@ void EngineImpl::alloc_state() {
         bBDyn = new_buf((size_t) BMAX * NCO * 4, true);
         bBGate = new_buf((size_t) BMAX * dp.rank * 4, true);
         bBLogits = new_buf((size_t) BMAX * hp.vocab * 4, true);
+        bTopIdx = new_buf((size_t) BMAX * 4 * 16 * 4, true);
+        bTopVal = new_buf((size_t) BMAX * 4 * 16 * 4, true);
     }
     reset();
 }
@@ -780,6 +984,45 @@ void EngineImpl::reset() {
     flush(true);
     seq.clear();
     passPos = 0; passN = 0; curRow = 0;
+    passIsTree = false; pathRows.clear();
+    memset(ngTab, -1, sizeof(ngTab));
+    ngIndexed = 0;
+    lastPassAcc = 0;
+    curPassAcc = 0;
+}
+
+void EngineImpl::ng_advance() {
+    const int n = (int) seq.size();
+    if (ngIndexed > n) ngIndexed = n;
+    for (int i = std::max(3, ngIndexed); i < n; ++i) {
+        const int32_t a = seq[i - 3], b = seq[i - 2], c = seq[i - 1], d = seq[i];
+        if ((a | b | c | d) < 0) continue;
+        const uint32_t h = ng_hash(a, b, c, d);
+        if (ngTab[h][0] < 0 || i - ngTab[h][0] >= 4) ngTab[h][1] = ngTab[h][0];
+        ngTab[h][0] = i;
+    }
+    ngIndexed = n;
+}
+
+int EngineImpl::ng_lookup(const int32_t * tail, int tailLen, int maxPos, int * outLen) const {
+    *outLen = 0;
+    if (tailLen < 4) return -1;
+    const int32_t a = tail[tailLen - 4], b = tail[tailLen - 3], c = tail[tailLen - 2], d = tail[tailLen - 1];
+    if ((a | b | c | d) < 0) return -1;
+    const uint32_t h = ng_hash(a, b, c, d);
+    int bestP = -1, bestL = 0;
+    const int lim = std::min(maxPos, (int) seq.size());
+    for (int slot = 0; slot < 2; ++slot) {
+        const int p = ngTab[h][slot];
+        if (p < 3 || p + 1 >= lim) continue;
+        if (seq[p] != d || seq[p - 1] != c || seq[p - 2] != b || seq[p - 3] != a) continue;
+        if (seq[p + 1] < 0 || seq[p + 1] >= hp.vocab) continue;
+        int L = 4;
+        while (L < tailLen && p >= L && seq[p - L] == tail[tailLen - 1 - L]) ++L;
+        if (L > bestL) { bestL = L; bestP = p; }
+    }
+    *outLen = bestL;
+    return bestP;
 }
 
 void EngineImpl::ensure_kv(int upto) {
@@ -787,16 +1030,27 @@ void EngineImpl::ensure_kv(int upto) {
     int cap = std::max(kvCap, 8192);
     while (cap < upto + 256) cap *= 2;   // slack: attention reads whole key tiles
     flush(true);
-    auto grow = [&](id<MTLBuffer> __strong & b, size_t width) {
-        id<MTLBuffer> n = new_buf((size_t) cap * width * 2, true);
-        if (kvCap > 0) memcpy(n.contents, b.contents, (size_t) kvCap * width * 2);
+    auto grow_all = [&](id<MTLBuffer> __strong & b, int nL, size_t width) {
+        if (nL <= 0) return;
+        id<MTLBuffer> n = new_buf((size_t) nL * cap * width * 2, true);
+        if (kvCap > 0 && b) {
+            for (int l = 0; l < nL; ++l) {
+                memcpy((char *) n.contents + (size_t) l * cap * width * 2,
+                       (const char *) b.contents + (size_t) l * kvCap * width * 2,
+                       (size_t) kvCap * width * 2);
+            }
+        }
         drop_buf(b);
         b = n;
     };
-    for (int l = 0; l < hp.nLayers; ++l) { grow(kvK[l], DKV); grow(kvV[l], DKV); }
-    for (int l = 0; l < dp.nLayers; ++l) { grow(dkK[l], dDKV); grow(dkV[l], dDKV); }
+    grow_all(bKVK, hp.nLayers, DKV);
+    grow_all(bKVV, hp.nLayers, DKV);
+    if (hasDraft) {
+        grow_all(bDKK, dp.nLayers, dDKV);
+        grow_all(bDKV, dp.nLayers, dDKV);
+    }
     kvCap = cap;
-    partChunks = cap / CHUNK_KEYS + 1;
+    partChunks = cap / 256 + 2;
     drop_buf(bPart);
     // per chunk: the rows of all KV heads of a pass (BMAX * NH), each [max, sum, 0, 0, acc (DH)]
     bPart = new_buf((size_t) partChunks * BMAX * hp.NH * (hp.DH + 4) * 4, true);
@@ -812,10 +1066,31 @@ void EngineImpl::embed_rows(const int32_t * toks, int n, float * dst, bool norma
     const uint32_t d = D;
     const int vocab = hp.vocab;
     const float eps = hp.eps;
+    bool anyImg = false;
+    for (int i = 0; i < n; ++i) if (toks[i] < 0) { anyImg = true; break; }
+    if (!anyImg && n <= BMAX) {
+        for (int i = 0; i < n; ++i) {
+            const int32_t t = toks[i];
+            float * o = dst + (size_t) i * d;
+            if (i > 0 && t == toks[i - 1]) {
+                memcpy(o, dst + (size_t) (i - 1) * d, d * 4);
+                continue;
+            }
+            if (t >= vocab) memset(o, 0, d * 4);
+            else dequant_range(type, base, (size_t) t * d, (size_t) (t + 1) * d, o);
+            if (normalize) {
+                float ss = 0;
+                vDSP_svesq(o, 1, &ss, d);
+                const float inv = 1.0f / sqrtf(ss / (float) d + eps);
+                vDSP_vsmul(o, 1, &inv, o, 1, d);
+            }
+        }
+        return;
+    }
     // rows of image embeddings are used as they are
-    std::vector<const float *> rowv(n, nullptr);
+    std::vector<const float *> rowv(anyImg ? n : 0, nullptr);
     std::vector<std::shared_ptr<const std::vector<float>>> hold;
-    {
+    if (anyImg) {
         std::lock_guard<std::mutex> lk(imgMu);
         for (int i = 0; i < n; ++i) {
             if (toks[i] >= 0) continue;
@@ -827,11 +1102,11 @@ void EngineImpl::embed_rows(const int32_t * toks, int n, float * dst, bool norma
             rowv[i] = it->second.rows->data() + (size_t) row * d;
         }
     }
-    const float * const * imgRow = rowv.data();
+    const float * const * imgRow = anyImg ? rowv.data() : nullptr;
     dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
         const int32_t t = toks[i];
         float * o = dst + i * d;
-        if (t < 0 && imgRow[i]) memcpy(o, imgRow[i], d * 4);
+        if (t < 0 && imgRow && imgRow[i]) memcpy(o, imgRow[i], d * 4);
         else if (t < 0 || t >= vocab) memset(o, 0, d * 4);
         else dequant_range(type, base, (size_t) t * d, (size_t) (t + 1) * d, o);
         if (normalize) {
@@ -861,12 +1136,34 @@ void EngineImpl::fill_rope(id<MTLBuffer> buf, int pos0, int n, float base, const
     const int half = hp.DH / 2;
     double freq[256];
     for (int i = 0; i < half; ++i) freq[i] = pow((double) base, -(double) i / half);
-    for (int t = 0; t < n; ++t)
+    if (n >= 128 && !depth) {
+        const double * fq = freq;
+        const size_t per = 64, nch = (size_t) (n + per - 1) / per;
+        dispatch_apply(nch, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ci) {
+            const int t0 = (int) (ci * per), t1 = std::min(n, t0 + (int) per);
+            for (int t = t0; t < t1; ++t) {
+                float * row = r + (size_t) t * 2 * half;
+                const double p = (double) (pos0 + t);
+                for (int i = 0; i < half; ++i) {
+                    double s, c;
+                    __sincos(p * fq[i], &s, &c);
+                    row[2 * i] = (float) c;
+                    row[2 * i + 1] = (float) s;
+                }
+            }
+        });
+        return;
+    }
+    for (int t = 0; t < n; ++t) {
+        float * row = r + (size_t) t * 2 * half;
+        const double p = (double) (pos0 + (depth ? depth[t] : t));
         for (int i = 0; i < half; ++i) {
-            const double th = (double) (pos0 + (depth ? depth[t] : t)) * freq[i];
-            r[(size_t) t * 2 * half + 2 * i] = (float) cos(th);
-            r[(size_t) t * 2 * half + 2 * i + 1] = (float) sin(th);
+            double s, c;
+            __sincos(p * freq[i], &s, &c);
+            row[2 * i] = (float) c;
+            row[2 * i + 1] = (float) s;
         }
+    }
 }
 
 // rows of a matrix -> FP16 rows row0, row0 + step, .. of dst
@@ -878,19 +1175,18 @@ void EngineImpl::expand(const Mat & M, id<MTLBuffer> dst, size_t dstOff, uint32_
     }
 }
 
-// expand the weights of a layer into an FP16 buffer laid out [IN | OUT | gate/up interleaved | DN]
+// expand the weights of a layer into an FP16 buffer laid out [IN | OUT | GU | DN]
 void EngineImpl::dequant(const LayerW & L, id<MTLBuffer> dst) {
     expand(L.IN, dst, wfIN);
     expand(L.OUT, dst, wfOUT);
-    expand(L.G, dst, wfGU, 0, 2);
-    expand(L.U, dst, wfGU, 1, 2);
+    expand(L.GU, dst, wfGU);
     expand(L.DN, dst, wfDN);
 }
 
 // cur (+)= add (see k_resnorm); out = rmsnorm(cur) * w
-void EngineImpl::resnorm(int N, B cur, int addMode, B add, B w2, B w, float eps, B outH, uint32_t ldo, B outF, B tap, uint32_t tapLd) {
-    NormArgs a{(uint32_t) N, eps, (uint32_t) addMode, POST_EPS, outF.buf ? 1u : 0u, ldo, tap.buf ? tapLd : 0u, 0};
-    if (N <= BMAX) groups("d_resnorm", a, {cur, add, w2, w, outH, outF, tap}, N, 1, 1024);
+void EngineImpl::resnorm(int N, B cur, int addMode, B add, B w2, B w, float eps, B outH, uint32_t ldo, B outF, B tap, uint32_t tapLd, bool emitXS) {
+    NormArgs a{(uint32_t) N, eps, (uint32_t) addMode, POST_EPS, outF.buf ? 1u : 0u, ldo, tap.buf ? tapLd : 0u, emitXS ? 1u : 0u};
+    if (N <= BMAX) groups("d_resnorm", a, {cur, add, w2, w, outH, outF, tap, B(bXS)}, N, 1, 256);
     else groups("k_resnorm", a, {cur, add, w2, w, outH, outF, tap}, N, 1, 32);
 }
 
@@ -900,7 +1196,7 @@ void EngineImpl::inject_kv(int N, int pos0, B P, uint32_t ldp, id<MTLBuffer> rop
         const LayerW & L = dlayers[l];
         APrepArgs a{(uint32_t) N, (uint32_t) pos0, ldp, (uint32_t) hp.NH, 0, (uint32_t) l * 2 * dDKV, (uint32_t) l * 2 * dDKV + dDKV,
                     (uint32_t) dp.NKV, 1, 1.0f, dp.eps, 0};
-        groups("k_attn_prep", a, {P, B(nil), B(L.small, L.oKN * 4), B(rope), B(nil), B(dkK[l]), B(dkV[l])}, 2 * dp.NKV, N, 32);
+        groups("k_attn_prep", a, {P, B(nil), B(L.small, L.oKN * 4), B(rope), B(nil), dk_k(l), dk_v(l)}, 2 * dp.NKV, N, 32);
     }
 }
 
@@ -913,75 +1209,126 @@ void EngineImpl::forward_batch(const int32_t * toks, int N, int pos0, bool wantL
     profT = now_s();
     embed_rows(toks, N, (float *) bCur.contents, true);
     fill_rope(bRope, pos0, N, hp.ropeBase);
+    if (hasDraft && dp.ropeBase != hp.ropeBase) fill_rope(bRope2, pos0, N, dp.ropeBase);
     prof("embed");
     dump("embd_norm", bCur, N, D, D, false);
 
-    for (int il = 0; il < hp.nLayers; ++il) {
-        const LayerW & L = layers[il];
-        dequant(L, bWf);
-        prof("dequant");
-        const int tk = hasDraft ? tapOf[il] : -1;
-        resnorm(N, B(bCur), il > 0 ? 1 : 0, B(bA), il > 0 ? B(layers[il - 1].small, layers[il - 1].oPF * 4) : B(nil), B(L.small, L.oN1 * 4), hp.eps,
-                B(bXh), D, B(nil), tk >= 0 ? B(bFeat, (size_t) tk * D * 2) : B(nil), FD);
-        prof("norm");
-        if (dumpF) {
-            if (il > 0) dump("l_out-" + std::to_string(il - 1), bCur, N, D, D, false);
-            dump("attn_norm-" + std::to_string(il), bXh, N, D, D, true);
+    if (fastPrefill && !dumpF) {
+        for (int il = 0; il < hp.nLayers; ++il) {
+            const LayerW & L = layers[il];
+            const int tk = hasDraft ? tapOf[il] : -1;
+            NormArgs na1{(uint32_t) N, hp.eps, il > 0 ? 1u : 0u, POST_EPS, 0u, D, tk >= 0 ? FD : 0u, 0u};
+            groups("k_resnorm_q8", na1,
+                   {B(bCur), B(bA), il > 0 ? B(layers[il - 1].small, layers[il - 1].oPF * 4) : B(nil),
+                    B(L.small, L.oN1 * 4), B(bXQ), B(bXSPf), tk >= 0 ? B(bFeat, (size_t) tk * D * 2) : B(nil)},
+                   N, 1, 256);
+            prof("norm");
+            gemm_i8(L.pIN, B(bXQ), B(bXSPf), B(bP), N, AIN);
+            prof("gemm in");
+            APrepArgs pa{(uint32_t) N, (uint32_t) pos0, AIN, 0, 0, 2 * DQ, 2 * DQ + DKV, (uint32_t) hp.NKV, L.swa ? 2u : 0u, 1.0f / sqrtf((float) hp.DH), hp.eps, 0};
+            groups("k_attn_prep", pa, {B(bP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bRope), B(bQG), kv_k(il), kv_v(il)}, hp.NH + 2 * hp.NKV, N, 32);
+            AttnArgs aa{(uint32_t) N, (uint32_t) pos0, AIN, DQ, (uint32_t) hp.NKV, L.swa ? (uint32_t) hp.win : 0u, 0, 0};
+            groups("k_attn_mpp", aa, {B(bQG), kv_k(il), kv_v(il), B(bP), B(bOh)}, (N + AQ - 1) / AQ, hp.NH, 32 * ANSG);
+            prof("attention");
+            groups("k_quant_h_q8", QuantHQ8Args{(uint32_t) N, DQ, DQ, 0}, {B(bOh), B(bXQ), B(bXSPf)}, N, 1, 256);
+            gemm_i8(L.pOUT, B(bXQ), B(bXSPf), B(bA), N, D);
+            prof("gemm out");
+            NormArgs na2{(uint32_t) N, hp.eps, 1u, POST_EPS, 0u, D, 0u, 0u};
+            groups("k_resnorm_q8", na2, {B(bCur), B(bA), B(L.small, L.oPA * 4), B(L.small, L.oN2 * 4), B(bXQ), B(bXSPf), B(nil)}, N, 1, 256);
+            prof("norm");
+            gemm_i8(L.pGU, B(bXQ), B(bXSPf), B(bH), N, 2 * FF, /*halfOut=*/true);
+            prof("gemm gate/up");
+            groups("k_act_q8", ActArgs{(uint32_t) N, 0, 0, 0}, {B(bH), B(bXQ), B(bXSPf)}, N, 1, 256);
+            prof("act");
+            gemm_i8(L.pDN, B(bXQ), B(bXSPf), B(bA), N, D);
+            prof("gemm down");
+            if (il == 1 || (il & 7) == 7) flush(false);
         }
-        gemm(B(bXh), B(bWf, wfIN), B(bP), N, AIN, D, D, AIN);
-        prof("gemm in");
-        APrepArgs pa{(uint32_t) N, (uint32_t) pos0, AIN, 0, 0, 2 * DQ, 2 * DQ + DKV, (uint32_t) hp.NKV, L.swa ? 2u : 0u, 1.0f / sqrtf((float) hp.DH), hp.eps, 0};
-        groups("k_attn_prep", pa, {B(bP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bRope), B(bQG), B(kvK[il]), B(kvV[il])}, hp.NH + 2 * hp.NKV, N, 32);
-        AttnArgs aa{(uint32_t) N, (uint32_t) pos0, AIN, DQ, (uint32_t) hp.NKV, L.swa ? (uint32_t) hp.win : 0u, 0, 0};
-        groups("k_attn_mpp", aa, {B(bQG), B(kvK[il]), B(kvV[il]), B(bP), B(bOh)}, (N + AQ - 1) / AQ, hp.NH, 32 * ANSG);
-        prof("attention");
-        if (dumpF) {
-            flush(true);
-            dump("Kcur_rope-" + std::to_string(il), kvK[il], N, DKV, DKV, true);     // (prompt at position 0)
-            const uint32_t gqa = hp.NH / hp.NKV;
-            id<MTLBuffer> t = new_buf((size_t) N * DQ * 2);
-            for (int n = 0; n < N; ++n)
-                for (int h = 0; h < hp.NH; ++h)
-                    memcpy((char *) t.contents + ((size_t) n * hp.NH + h) * hp.DH * 2,
-                           (char *) bQG.contents + (((size_t) (h / gqa) * N + n) * gqa + h % gqa) * hp.DH * 2, hp.DH * 2);
-            dump("Qcur_rope-" + std::to_string(il), t, N, DQ, DQ, true);             // (pre-scaled by 1/sqrt(DH))
-            drop_buf(t);
+        if (wantLogits) {
+            resnorm(1, B(bCur, (size_t) (N - 1) * D * 4), 1, B(bA, (size_t) (N - 1) * D * 4),
+                    B(layers.back().small, layers.back().oPF * 4), B(bOutNorm), hp.eps, B(bXh), D);
+            useMm8 = passMm8[1];
+            mv(1, 0, head, B(bXh), D, B(bLogits), hp.vocab);
+            CapArgs cp{(uint32_t) hp.vocab, hp.logitScale, hp.softcap, 0};
+            threads("k_softcap", cp, {B(bLogits)}, hp.vocab, 1);
         }
-        dump("attn_gated-" + std::to_string(il), bOh, N, DQ, DQ, true);
-        gemm(B(bOh), B(bWf, wfOUT), B(bA), N, D, DQ, DQ, D);
-        prof("gemm out");
-        dump("attn_o_proj-" + std::to_string(il), bA, N, D, D, false);
-        resnorm(N, B(bCur), 1, B(bA), B(L.small, L.oPA * 4), B(L.small, L.oN2 * 4), hp.eps, B(bXh), D);
-        prof("norm");
-        gemm(B(bXh), B(bWf, wfGU), B(bH), N, 2 * FF, D, D, 2 * FF);
-        prof("gemm gate/up");
-        ActArgs ca{(uint32_t) N, 0, 0, 0};
-        threads("k_act", ca, {B(bH), B(bAct)}, FF / 4, N);
-        prof("act");
-        gemm_sliced(B(bAct), B(bWf, wfDN), B(bA), N, D, FF, D, FF / 4);
-        prof("gemm down");
-        dump("ffn_out-" + std::to_string(il), bA, N, D, D, false);
-        if ((il & 7) == 7) flush(false);
-    }
-    resnorm(N, B(bCur), 1, B(bA), B(layers.back().small, layers.back().oPF * 4), B(bOutNorm), hp.eps, B(bXh), D);
-    if (dumpF) {
-        dump("l_out-" + std::to_string(hp.nLayers - 1), bCur, N, D, D, false);
-        dump("result_norm", bXh, N, D, D, true);
-    }
-    if (wantLogits) {
-        mv(1, 0, head, B(bXh, (size_t) (N - 1) * D * 2), D, B(bLogits), hp.vocab);
-        CapArgs cp{(uint32_t) hp.vocab, hp.logitScale, hp.softcap, 0};
-        threads("k_softcap", cp, {B(bLogits)}, hp.vocab, 1);
-    }
-    prof("head");
-    if (hasDraft) {
-        // the drafter's cache: fuse the hidden states, then keys and values of every drafter layer
-        gemm_sliced(B(bFeat), B(dFCh), B(bA), N, D, FD, D, D);
-        resnorm(N, B(bA), 0, B(nil), B(nil), B(bDNorms), dp.eps, B(bXh), D);
-        gemm(B(bXh), B(dKVh), B(bP), N, dKVALL, D, D, dKVALL);
-        if (dp.ropeBase != hp.ropeBase) { flush(true); fill_rope(bRope, pos0, N, dp.ropeBase); }
-        inject_kv(N, pos0, B(bP), dKVALL, bRope);
-        prof("drafter cache");
+        prof("head");
+        if (hasDraft) {
+            groups("k_quant_h_q8", QuantHQ8Args{(uint32_t) N, FD, D, 0}, {B(bFeat), B(bFeatQ), B(bXSPf)}, N, 1, 256);
+            gemm_i8(pDFC, B(bFeatQ), B(bXSPf), B(bA), N, D);
+            NormArgs dna{(uint32_t) N, dp.eps, 0u, POST_EPS, 0u, D, 0u, 0u};
+            groups("k_resnorm_q8", dna, {B(bA), B(nil), B(nil), B(bDNorms), B(bXQ), B(bXSPf), B(nil)}, N, 1, 256);
+            gemm_i8(pDKV, B(bXQ), B(bXSPf), B(bP), N, dKVALL);
+            inject_kv(N, pos0, B(bP), dKVALL, dp.ropeBase != hp.ropeBase ? bRope2 : bRope);
+            prof("drafter cache");
+        }
+    } else {
+        for (int il = 0; il < hp.nLayers; ++il) {
+            const LayerW & L = layers[il];
+            dequant(L, bWf);
+            prof("dequant");
+            const int tk = hasDraft ? tapOf[il] : -1;
+            resnorm(N, B(bCur), il > 0 ? 1 : 0, B(bA), il > 0 ? B(layers[il - 1].small, layers[il - 1].oPF * 4) : B(nil), B(L.small, L.oN1 * 4), hp.eps,
+                    B(bXh), D, B(nil), tk >= 0 ? B(bFeat, (size_t) tk * D * 2) : B(nil), FD);
+            prof("norm");
+            if (dumpF) {
+                if (il > 0) dump("l_out-" + std::to_string(il - 1), bCur, N, D, D, false);
+                dump("attn_norm-" + std::to_string(il), bXh, N, D, D, true);
+            }
+            gemm(B(bXh), B(bWf, wfIN), B(bP), N, AIN, D, D, AIN);
+            prof("gemm in");
+            APrepArgs pa{(uint32_t) N, (uint32_t) pos0, AIN, 0, 0, 2 * DQ, 2 * DQ + DKV, (uint32_t) hp.NKV, L.swa ? 2u : 0u, 1.0f / sqrtf((float) hp.DH), hp.eps, 0};
+            groups("k_attn_prep", pa, {B(bP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bRope), B(bQG), kv_k(il), kv_v(il)}, hp.NH + 2 * hp.NKV, N, 32);
+            AttnArgs aa{(uint32_t) N, (uint32_t) pos0, AIN, DQ, (uint32_t) hp.NKV, L.swa ? (uint32_t) hp.win : 0u, 0, 0};
+            groups("k_attn_mpp", aa, {B(bQG), kv_k(il), kv_v(il), B(bP), B(bOh)}, (N + AQ - 1) / AQ, hp.NH, 32 * ANSG);
+            prof("attention");
+            if (dumpF) {
+                flush(true);
+                dump("Kcur_rope-" + std::to_string(il), kv_k(il).buf, N, DKV, DKV, true, kv_k(il).off);
+                const uint32_t gqa = hp.NH / hp.NKV;
+                id<MTLBuffer> t = new_buf((size_t) N * DQ * 2);
+                for (int n = 0; n < N; ++n)
+                    for (int h = 0; h < hp.NH; ++h)
+                        memcpy((char *) t.contents + ((size_t) n * hp.NH + h) * hp.DH * 2,
+                               (char *) bQG.contents + (((size_t) (h / gqa) * N + n) * gqa + h % gqa) * hp.DH * 2, hp.DH * 2);
+                dump("Qcur_rope-" + std::to_string(il), t, N, DQ, DQ, true);
+                drop_buf(t);
+            }
+            dump("attn_gated-" + std::to_string(il), bOh, N, DQ, DQ, true);
+            gemm(B(bOh), B(bWf, wfOUT), B(bA), N, D, DQ, DQ, D);
+            prof("gemm out");
+            dump("attn_o_proj-" + std::to_string(il), bA, N, D, D, false);
+            resnorm(N, B(bCur), 1, B(bA), B(L.small, L.oPA * 4), B(L.small, L.oN2 * 4), hp.eps, B(bXh), D);
+            prof("norm");
+            gemm(B(bXh), B(bWf, wfGU), B(bH), N, 2 * FF, D, D, 2 * FF);
+            prof("gemm gate/up");
+            ActArgs ca{(uint32_t) N, 0, 0, 0};
+            threads("k_act", ca, {B(bH), B(bAct)}, FF / 4, N);
+            prof("act");
+            gemm_sliced(B(bAct), B(bWf, wfDN), B(bA), N, D, FF, D, FF / 4);
+            prof("gemm down");
+            dump("ffn_out-" + std::to_string(il), bA, N, D, D, false);
+            if ((il & 7) == 7) flush(false);
+        }
+        resnorm(N, B(bCur), 1, B(bA), B(layers.back().small, layers.back().oPF * 4), B(bOutNorm), hp.eps, B(bXh), D);
+        if (dumpF) {
+            dump("l_out-" + std::to_string(hp.nLayers - 1), bCur, N, D, D, false);
+            dump("result_norm", bXh, N, D, D, true);
+        }
+        if (wantLogits) {
+            useMm8 = passMm8[1];
+            mv(1, 0, head, B(bXh, (size_t) (N - 1) * D * 2), D, B(bLogits), hp.vocab);
+            CapArgs cp{(uint32_t) hp.vocab, hp.logitScale, hp.softcap, 0};
+            threads("k_softcap", cp, {B(bLogits)}, hp.vocab, 1);
+        }
+        prof("head");
+        if (hasDraft) {
+            gemm_sliced(B(bFeat), B(dFCh), B(bA), N, D, FD, D, D);
+            resnorm(N, B(bA), 0, B(nil), B(nil), B(bDNorms), dp.eps, B(bXh), D);
+            gemm(B(bXh), B(dKVh), B(bP), N, dKVALL, D, D, dKVALL);
+            inject_kv(N, pos0, B(bP), dKVALL, dp.ropeBase != hp.ropeBase ? bRope2 : bRope);
+            prof("drafter cache");
+        }
     }
     flush(true);
 
@@ -996,22 +1343,25 @@ void EngineImpl::forward_batch(const int32_t * toks, int N, int pos0, bool wantL
 // ----------------------------------------------------------------------------------------------------
 // y[b][r] (op)= <W_r, x_b> for the rows of W and Bn right-hand sides.  mode 0 stores f32, 1 adds,
 // 3 stores silu(gate[b][r]) * <W_r, x_b> as halves.
-void EngineImpl::mv(int Bn, int mode, const Mat & W, B x, uint32_t ldx, B y, uint32_t ldy, id<MTLBuffer> gate) {
-    MvArgs a{W.K, ldx, ldy, 0};
+void EngineImpl::mv(int Bn, int mode, const Mat & W, B x, uint32_t ldx, B y, uint32_t ldy, id<MTLBuffer> gate, bool xsReady) {
+    MvArgs a{W.K, ldx, ldy, (uint32_t) Bn};
     for (const Seg & sg : W.segs) {
         const B w(W.buf, sg.off);
-        if (useMm8 && (sg.fmt == F_Q8T || sg.fmt == F_N4L)) {
+        if (useMm8 && mode == 0 && (sg.fmt == F_Q8T || sg.fmt == F_N4L)) {
             const bool n4 = sg.fmt == F_N4L;
-            if (n4 && &sg == &W.segs[0]) {
+            if (n4 && !xsReady && &sg == &W.segs[0]) {
                 fc(Bn);
                 threads("d_xsum", a, {x, B(bXS)}, W.K / 32, Bn);
             }
-            const B out = mode == 0 ? B(y.buf, y.off + (size_t) sg.row0 * 4) : B(bDU, (size_t) sg.row0 * 4);
-            fc(Bn, 0, sg.fmt);
-            groups(n4 ? "d_mm4" : "d_mm8", a, {w, x, out, B(bXS)}, sg.rows / m8t, 1, 32 * m8sg);
-            if (mode != 0) {
-                ActArgs ca{(uint32_t) (Bn * ldy / 4), 0, 0, 0};     // (whole rows; a matrix is one segment here)
-                threads("d_act", ca, {B(gate), B(bDU), y}, (size_t) Bn * ldy / 4, 1);
+            const bool split3 = W.K == FF && W.rows == D && W.segs.size() == 1 && y.off == 0 && Bn <= BMAX;
+            if (split3) {
+                MvArgs sa{W.K, ldx, ldy, (uint32_t) Bn | (3u << 16)};
+                groups(mm_kname(n4, Bn), sa, {w, x, B(bDGU), B(bXS)}, sg.rows / m8t, 3, Bn > 16 ? 128 : 64);
+                const uint32_t n4f = (uint32_t) (Bn * ldy / 4);
+                threads("d_reduce3", ActArgs{n4f, n4f, 0, 0}, {B(bDGU), y}, n4f, 1);
+            } else {
+                const B out(y.buf, y.off + (size_t) sg.row0 * 4);
+                groups(mm_kname(n4, Bn), a, {w, x, out, B(bXS)}, sg.rows / m8t, 1, Bn > 16 ? 128 : 64);
             }
             continue;
         }
@@ -1022,17 +1372,25 @@ void EngineImpl::mv(int Bn, int mode, const Mat & W, B x, uint32_t ldx, B y, uin
 }
 
 // attention of Bn tokens at pos0.. over a cache (their own keys and values are already in it); queries in bDQG
-void EngineImpl::dec_attention(int nKV, id<MTLBuffer> K, id<MTLBuffer> V, int Bn, int pos0, B P, uint32_t ldp, bool hasGate, uint32_t gateOff,
+void EngineImpl::dec_attention(int nKV, B K, B V, int Bn, int pos0, B P, uint32_t ldp, bool hasGate, uint32_t gateOff,
                                int win, bool causal, B outH, uint32_t ldo, bool tree) {
     const int kBase = win && pos0 + 1 > win ? (pos0 + 1 - win) / AC * AC : 0;
-    const int nChunks = (pos0 + Bn - kBase + CHUNK_KEYS - 1) / CHUNK_KEYS;
+    const int totalKeys = pos0 + Bn - kBase;
     const int rows = Bn * (hp.NH / nKV), nTiles = (rows + AQ - 1) / AQ;
-    DAttnArgs a{(uint32_t) pos0, (uint32_t) nChunks, CHUNK_KEYS, (uint32_t) kBase, (uint32_t) nKV, (uint32_t) win, causal ? 1u : 0u, ldp, ldo,
+    const int qGroups = nKV * nTiles;
+    const int targetChunks = std::max(1, (64 + qGroups - 1) / qGroups);
+    int ck = ((totalKeys + targetChunks - 1) / targetChunks + AC - 1) / AC * AC;
+    ck = std::max(256, std::min(CHUNK_KEYS, ck));
+    const int nChunks = std::min(partChunks, std::max(1, (totalKeys + ck - 1) / ck));
+    if (nChunks * ck < totalKeys) ck = ((totalKeys + nChunks - 1) / nChunks + AC - 1) / AC * AC;
+    DAttnArgs a{(uint32_t) pos0, (uint32_t) nChunks, (uint32_t) ck, (uint32_t) kBase, (uint32_t) nKV, (uint32_t) win, causal ? 1u : 0u, ldp, ldo,
                 gateOff, hasGate ? 1u : 0u, tree ? 1u : 0u};
     fc(Bn);
-    groups("d_attn_chunk", a, {B(bDQG), B(K), B(V), B(bPart), B(bTree)}, nChunks, nKV * nTiles, 32 * ANSG);
-    fc(Bn);
-    groups("d_attn_merge", a, {B(bPart), P, outH}, hp.NH, Bn, 32);
+    groups("d_attn_chunk", a, {B(bDQG), K, V, B(bPart), B(bTree), P, outH}, nChunks, qGroups, 32 * ANSG);
+    if (nChunks > 1) {
+        fc(Bn);
+        groups("d_attn_merge", a, {B(bPart), P, outH}, hp.NH, Bn, 32);
+    }
 }
 
 // Evaluate Bn tokens at positions pos..: the first is certain, the rest are drafts.  Every row writes its keys and
@@ -1055,42 +1413,43 @@ void EngineImpl::run_pass(const int32_t * toks, int Bn, int pos, const int * par
     }
     const bool tree = passIsTree;
     fill_rope(bDRope, pos, Bn, hp.ropeBase, passDep);
+    if (hasDraft && dp.ropeBase != hp.ropeBase) fill_rope(bDRope2, pos, Bn, dp.ropeBase, passDep);
 
     for (int il = 0; il < hp.nLayers; ++il) {
         const LayerW & L = layers[il];
         const int tk = hasDraft ? tapOf[il] : -1;
         resnorm(Bn, B(bDCur), il > 0 ? 1 : 0, B(bDA), il > 0 ? B(layers[il - 1].small, layers[il - 1].oPF * 4) : B(nil), B(L.small, L.oN1 * 4), hp.eps,
-                B(bDXh), LDX, B(nil), tk >= 0 ? B(bDFeat, (size_t) tk * D * 2) : B(nil), FD);
+                B(bDXh), LDX, B(nil), tk >= 0 ? B(bDFeat, (size_t) tk * D * 2) : B(nil), FD, /*emitXS=*/true);
         if (profFine) prof("d norm");
-        mv(Bn, 0, L.IN, B(bDXh), LDX, B(bDP), AIN);
+        mv(Bn, 0, L.IN, B(bDXh), LDX, B(bDP), AIN, nil, /*xsReady=*/true);
         if (profFine) prof("d mv in");
         APrepArgs pa{(uint32_t) Bn, (uint32_t) pos, AIN, 0, 0, 2 * DQ, 2 * DQ + DKV, (uint32_t) hp.NKV, L.swa ? 2u : 0u, 1.0f / sqrtf((float) hp.DH), hp.eps, 0};
-        groups("k_attn_prep", pa, {B(bDP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bDRope), B(bDQG), B(kvK[il]), B(kvV[il])}, hp.NH + 2 * hp.NKV, Bn, 32);
-        dec_attention(hp.NKV, kvK[il], kvV[il], Bn, pos, B(bDP), AIN, true, DQ, L.swa ? hp.win : 0, true, B(bDXh), LDX, tree);
+        groups("k_attn_prep", pa, {B(bDP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bDRope), B(bDQG), kv_k(il), kv_v(il)}, hp.NH + 2 * hp.NKV, Bn, 32);
+        dec_attention(hp.NKV, kv_k(il), kv_v(il), Bn, pos, B(bDP), AIN, true, DQ, L.swa ? hp.win : 0, true, B(bDXh), LDX, tree);
         if (profFine) prof("d attention");
         mv(Bn, 0, L.OUT, B(bDXh), LDX, B(bDA), D);
         if (profFine) prof("d mv out");
-        resnorm(Bn, B(bDCur), 1, B(bDA), B(L.small, L.oPA * 4), B(L.small, L.oN2 * 4), hp.eps, B(bDXh), LDX);
+        resnorm(Bn, B(bDCur), 1, B(bDA), B(L.small, L.oPA * 4), B(L.small, L.oN2 * 4), hp.eps, B(bDXh), LDX, B(nil), B(nil), 0, /*emitXS=*/true);
         if (profFine) prof("d norm");
-        mv(Bn, 0, L.G, B(bDXh), LDX, B(bDG), FF);
-        if (profFine) prof("d mv gate");
-        mv(Bn, 3, L.U, B(bDXh), LDX, B(bDAct), FF, bDG);
-        if (profFine) prof("d mv up");
-        mv(Bn, 0, L.DN, B(bDAct), FF, B(bDA), D);
+        mv(Bn, 0, L.GU, B(bDXh), LDX, B(bDGU), 2 * FF, nil, /*xsReady=*/true);
+        if (profFine) prof("d mv gu");
+        groups("d_swiglu_xs", ActArgs{(uint32_t) Bn, 0, 0, 0}, {B(bDGU), B(bDAct), B(bXS)}, FF / 128, Bn, 32);
+        if (profFine) prof("d act");
+        mv(Bn, 0, L.DN, B(bDAct), FF, B(bDA), D, nil, /*xsReady=*/true);
         if (profFine) prof("d mv down");
         else if (profOn) prof(L.swa ? "local layer" : "global layer");
+        else if (il == 1 || il == 17 || il == 35) flush(false);
     }
-    resnorm(Bn, B(bDCur), 1, B(bDA), B(layers.back().small, layers.back().oPF * 4), B(bOutNorm), hp.eps, B(bDXh), LDX);
-    mv(Bn, 0, head, B(bDXh), LDX, B(bLogits), hp.vocab);
+    resnorm(Bn, B(bDCur), 1, B(bDA), B(layers.back().small, layers.back().oPF * 4), B(bOutNorm), hp.eps, B(bDXh), LDX, B(nil), B(nil), 0, /*emitXS=*/true);
+    mv(Bn, 0, head, B(bDXh), LDX, B(bLogits), hp.vocab, nil, /*xsReady=*/true);
     CapArgs cp{(uint32_t) (Bn * hp.vocab), hp.logitScale, hp.softcap, 0};
     threads("k_softcap", cp, {B(bLogits)}, (size_t) Bn * hp.vocab, 1);
     prof("head");
     if (hasDraft) {
         mv(Bn, 0, dFC, B(bDFeat), FD, B(bDA), D);
-        resnorm(Bn, B(bDA), 0, B(nil), B(nil), B(bDNorms), dp.eps, B(bDXh), LDX);
-        mv(Bn, 0, dKV, B(bDXh), LDX, B(bDP), dKVALL);
-        if (dp.ropeBase != hp.ropeBase) { flush(true); fill_rope(bDRope, pos, Bn, dp.ropeBase, passDep); }
-        inject_kv(Bn, pos, B(bDP), dKVALL, bDRope);
+        resnorm(Bn, B(bDA), 0, B(nil), B(nil), B(bDNorms), dp.eps, B(bDXh), LDX, B(nil), B(nil), 0, /*emitXS=*/true);
+        mv(Bn, 0, dKV, B(bDXh), LDX, B(bDP), dKVALL, nil, /*xsReady=*/true);
+        inject_kv(Bn, pos, B(bDP), dKVALL, dp.ropeBase != hp.ropeBase ? bDRope2 : bDRope);
     }
     flush(true);
     prof("drafter cache");
@@ -1100,17 +1459,26 @@ void EngineImpl::run_pass(const int32_t * toks, int Bn, int pos, const int * par
     for (int i = 0; i < Bn; ++i) passTok[i] = toks[i];
 }
 
-// Move the keys and values of the accepted path of a tree pass from their rows to their positions.
+// Move the keys and values of the accepted path of a tree pass from their rows to their positions on the GPU.
 void EngineImpl::compact() {
-    if (passIsTree) {
-        for (size_t d = 1; d <= pathRows.size(); ++d) {
+    if (passIsTree && !pathRows.empty()) {
+        CompactHdr hdr{};
+        for (size_t d = 1; d <= pathRows.size() && hdr.nMoves < 32; ++d) {
             const size_t r = (size_t) pathRows[d - 1];
             if (r == d) continue;
-            auto mv_row = [&](id<MTLBuffer> b, size_t w) {
-                memcpy((char *) b.contents + ((size_t) passPos + d) * w * 2, (char *) b.contents + ((size_t) passPos + r) * w * 2, w * 2);
-            };
-            for (int l = 0; l < hp.nLayers; ++l) { mv_row(kvK[l], DKV); mv_row(kvV[l], DKV); }
-            if (hasDraft) for (int l = 0; l < dp.nLayers; ++l) { mv_row(dkK[l], dDKV); mv_row(dkV[l], dDKV); }
+            hdr.mv[hdr.nMoves++] = {(uint32_t) (passPos + r), (uint32_t) (passPos + d)};
+        }
+        if (hdr.nMoves > 0) {
+            hdr.width = DKV;
+            hdr.layerStride = (uint32_t) ((size_t) kvCap * DKV);
+            groups("k_compact", hdr, {B(bKVK)}, hp.nLayers, 1, 64);
+            groups("k_compact", hdr, {B(bKVV)}, hp.nLayers, 1, 64);
+            if (hasDraft) {
+                hdr.width = dDKV;
+                hdr.layerStride = (uint32_t) ((size_t) kvCap * dDKV);
+                groups("k_compact", hdr, {B(bDKK)}, dp.nLayers, 1, 64);
+                groups("k_compact", hdr, {B(bDKV)}, dp.nLayers, 1, 64);
+            }
         }
     }
     passIsTree = false;
@@ -1118,8 +1486,8 @@ void EngineImpl::compact() {
 }
 
 // The drafter on the block [anchor, MASK x (nb - 1)] at positions pos..: the anchor is the token about to be
-// evaluated, the cache holds the positions before it.  Writes the chain the selector picks for the masked
-// positions to out[] with the probability it gave each choice; returns their number (nb - 1).
+// evaluated, the cache holds the positions before it.  When out/prob are non-null, writes the chain the selector
+// picks for the masked positions; always populates the top-K lattice for build_tree().
 int EngineImpl::draft_block(int32_t anchor, int pos, int nb, int32_t * out, float * prob) {
     compact();
     ensure_kv(pos + nb);
@@ -1140,75 +1508,103 @@ int EngineImpl::draft_block(int32_t anchor, int pos, int nb, int32_t * out, floa
         conv(0, B(bBXf), L, L.oCA, B(bDXh), B(nil));
         mv(nb, 0, L.IN, B(bDXh), LDX, B(bDP), dAIN);
         APrepArgs pa{(uint32_t) nb, (uint32_t) pos, dAIN, 0, 0, DQ, DQ + dDKV, (uint32_t) dp.NKV, 1, 1.0f / sqrtf((float) hp.DH), dp.eps, 0};
-        groups("k_attn_prep", pa, {B(bDP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bDRope), B(bDQG), B(dkK[il]), B(dkV[il])}, hp.NH + 2 * dp.NKV, nb, 32);
-        dec_attention(dp.NKV, dkK[il], dkV[il], nb, pos, B(bDP), dAIN, false, 0, dp.win, false, B(bDXh), LDX);
+        groups("k_attn_prep", pa, {B(bDP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bDRope), B(bDQG), dk_k(il), dk_v(il)}, hp.NH + 2 * dp.NKV, nb, 32);
+        dec_attention(dp.NKV, dk_k(il), dk_v(il), nb, pos, B(bDP), dAIN, false, 0, dp.win, false, B(bDXh), LDX);
         mv(nb, 0, L.OUT, B(bDXh), LDX, B(bDA), D);
         conv(1, B(bDA), L, L.oCA, B(nil), B(bBA));
         resnorm(nb, B(bDCur), 2, B(bBA), B(nil), B(L.small, L.oN2 * 4), dp.eps, B(bDXh), LDX, B(bBXf));
         mv(nb, 0, L.CF, B(bDXh), LDX, B(bBDyn), NCO);
         conv(0, B(bBXf), L, L.oCF, B(bDXh), B(nil));
-        mv(nb, 0, L.G, B(bDXh), LDX, B(bDG), FF);
-        mv(nb, 3, L.U, B(bDXh), LDX, B(bDAct), FF, bDG);
-        mv(nb, 0, L.DN, B(bDAct), FF, B(bDA), D);
+        mv(nb, 0, L.GU, B(bDXh), LDX, B(bDGU), 2 * FF);
+        groups("d_swiglu_xs", ActArgs{(uint32_t) nb, 0, 0, 0}, {B(bDGU), B(bDAct), B(bXS)}, FF / 128, nb, 32);
+        mv(nb, 0, L.DN, B(bDAct), FF, B(bDA), D, nil, /*xsReady=*/true);
         conv(1, B(bDA), L, L.oCF, B(nil), B(bBA));
+        if (!profOn && il == 0) flush(false);
     }
     resnorm(nb, B(bDCur), 2, B(bBA), B(nil), B(bDNorms, (size_t) D * 4), dp.eps, B(bDXh), LDX);
     // candidates and the selector's gate for the masked rows only
     const int nm = nb - 1;
+    useMm8 = passMm8[nm];
     mv(nm, 0, dSel, B(bDXh, (size_t) LDX * 2), LDX, B(bBGate), dp.rank);
-    mv(nm, 0, head, B(bDXh, (size_t) LDX * 2), LDX, B(bBLogits), hp.vocab);
+    mv(nm, 0, dHead, B(bDXh, (size_t) LDX * 2), LDX, B(bBLogits), hp.vocab);
+    const int K = dp.topK, R = dp.rank, V = hp.vocab;
+    const uint32_t kSplits = 4;
+    if (K <= 16)
+        groups("k_topk16", TopKArgs{(uint32_t) V, (uint32_t) K, kSplits, 0}, {B(bBLogits), B(bTopIdx), B(bTopVal)}, nm, kSplits, 256);
     flush(true);
     if (profFine) prof("draft gpu");
 
-    // the topK largest logits of every row
-    const int K = dp.topK, R = dp.rank, V = hp.vocab;
-    std::vector<int32_t> cand((size_t) nm * K);
-    std::vector<float> unary((size_t) nm * K);
-    int32_t * candp = cand.data();
-    float * unaryp = unary.data();
-    const float * lg = (const float *) bBLogits.contents;
-    dispatch_apply(nm, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
-        const float * l = lg + i * V;
-        int32_t * c = candp + i * K;
-        float * u = unaryp + i * K;
-        int n = 0;
-        float thr = -INFINITY;       // smallest kept value once K are kept
-        int at = 0;
-        for (int t = 0; t < V; ++t) {
-            const float v = l[t];
-            if (n == K && !(v > thr)) continue;
-            if (n < K) { c[n] = t; u[n] = v; ++n; }
-            else { c[at] = t; u[at] = v; }
-            if (n == K) {
-                at = 0;
-                for (int k = 1; k < K; ++k) if (u[k] < u[at]) at = k;
-                thr = u[at];
+    latN = nm;
+    latCand.resize((size_t) nm * K);
+    latUnary.resize((size_t) nm * K);
+    if (K <= 16) {
+        const int32_t * ti = (const int32_t *) bTopIdx.contents;
+        const float * tv = (const float *) bTopVal.contents;
+        for (int r = 0; r < nm; ++r) {
+            int cur[4] = {0, 0, 0, 0};
+            for (int k = 0; k < K; ++k) {
+                int bestS = 0;
+                float bestV = -INFINITY;
+                for (int s = 0; s < (int) kSplits; ++s) {
+                    const float v = tv[(r * kSplits + s) * K + cur[s]];
+                    if (v > bestV) { bestV = v; bestS = s; }
+                }
+                latCand[(size_t) r * K + k] = ti[(r * kSplits + bestS) * K + cur[bestS]];
+                latUnary[(size_t) r * K + k] = bestV;
+                ++cur[bestS];
             }
         }
-    });
+    } else {
+        int32_t * candp = latCand.data();
+        float * unaryp = latUnary.data();
+        const float * lg = (const float *) bBLogits.contents;
+        dispatch_apply(nm, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+            const float * l = lg + i * V;
+            int32_t * c = candp + i * K;
+            float * u = unaryp + i * K;
+            int n = 0; float thr = -INFINITY; int at = 0;
+            for (int t = 0; t < V; ++t) {
+                const float v = l[t];
+                if (n == K && !(v > thr)) continue;
+                if (n < K) { c[n] = t; u[n] = v; ++n; }
+                else { c[at] = t; u[at] = v; }
+                if (n == K) { at = 0; for (int k = 1; k < K; ++k) if (u[k] < u[at]) at = k; thr = u[at]; }
+            }
+        });
+    }
     if (profFine) prof("draft topk");
-    // walk the chain: score(k | predecessor) = <next[cand k], prev[predecessor] * gate> + logit(cand k)
     const float * gate = (const float *) bBGate.contents;
-    latN = nm; latCand = cand; latUnary = unary; latGate.assign(gate, gate + (size_t) nm * R);
-    std::vector<float> pv(R), sv(R), sc(K);
-    int32_t pred = anchor;
-    for (int i = 0; i < nm; ++i) {
-        dequant_range(selPrev->type, selPrev->data, (size_t) pred * R, (size_t) (pred + 1) * R, pv.data());
-        vDSP_vmul(pv.data(), 1, gate + (size_t) i * R, 1, pv.data(), 1, R);
-        int best = 0;
-        for (int k = 0; k < K; ++k) {
-            const int32_t c = cand[(size_t) i * K + k];
-            dequant_range(selNext->type, selNext->data, (size_t) c * R, (size_t) (c + 1) * R, sv.data());
-            float dot = 0;
-            vDSP_dotpr(sv.data(), 1, pv.data(), 1, &dot, R);
-            sc[k] = dot + unary[(size_t) i * K + k];
-            if (sc[k] > sc[best]) best = k;
+    latGate.assign(gate, gate + (size_t) nm * R);
+
+    if (out && prob) {
+        const bool fastQ8 = selPrev->type == GG_Q8_0 && selNext->type == GG_Q8_0 && (R % 32 == 0);
+        std::vector<float> pv(R), sv(fastQ8 ? 0 : R), sc(K);
+        int32_t pred = anchor;
+        for (int i = 0; i < nm; ++i) {
+            if (fastQ8) {
+                sel_decode_mul_q8(selPrev->data, (size_t) pred, R, gate + (size_t) i * R, pv.data());
+            } else {
+                dequant_range(selPrev->type, selPrev->data, (size_t) pred * R, (size_t) (pred + 1) * R, pv.data());
+                vDSP_vmul(pv.data(), 1, gate + (size_t) i * R, 1, pv.data(), 1, R);
+            }
+            int best = 0;
+            for (int k = 0; k < K; ++k) {
+                const int32_t c = latCand[(size_t) i * K + k];
+                float dot = 0;
+                if (fastQ8) dot = sel_dot_q8(selNext->data, (size_t) c, R, pv.data());
+                else {
+                    dequant_range(selNext->type, selNext->data, (size_t) c * R, (size_t) (c + 1) * R, sv.data());
+                    vDSP_dotpr(sv.data(), 1, pv.data(), 1, &dot, R);
+                }
+                sc[k] = dot + latUnary[(size_t) i * K + k];
+                if (sc[k] > sc[best]) best = k;
+            }
+            float z = 0;
+            for (int k = 0; k < K; ++k) z += expf(sc[k] - sc[best]);
+            pred = latCand[(size_t) i * K + best];
+            out[i] = pred;
+            prob[i] = 1.0f / z;
         }
-        float z = 0;
-        for (int k = 0; k < K; ++k) z += expf(sc[k] - sc[best]);
-        pred = cand[(size_t) i * K + best];
-        out[i] = pred;
-        prob[i] = 1.0f / z;
     }
     return nm;
 }
@@ -1218,21 +1614,29 @@ int EngineImpl::draft_block(int32_t anchor, int pos, int nb, int32_t * out, floa
 // decreasing probability, so every prefix of the list is itself the best tree of its size.
 void EngineImpl::build_tree(int32_t anchor, int budget, std::vector<TNode> & nodes, int off) {
     const int K = dp.topK, R = dp.rank;
+    const bool fastQ8 = selPrev->type == GG_Q8_0 && selNext->type == GG_Q8_0 && (R % 32 == 0);
     struct Kids { int32_t tok[16]; float p[16]; };
     std::vector<Kids> kids;
-    std::vector<float> pv(R), sv(R);
+    std::vector<float> pv(R), sv(fastQ8 ? 0 : R);
     auto expand = [&](int node) {
         const TNode nd = nodes[node];
         Kids k{};
         const int i = nd.depth + off;      // row of the lattice the children come from
-        dequant_range(selPrev->type, selPrev->data, (size_t) nd.tok * R, (size_t) (nd.tok + 1) * R, pv.data());
-        vDSP_vmul(pv.data(), 1, latGate.data() + (size_t) i * R, 1, pv.data(), 1, R);
+        if (fastQ8) {
+            sel_decode_mul_q8(selPrev->data, (size_t) nd.tok, R, latGate.data() + (size_t) i * R, pv.data());
+        } else {
+            dequant_range(selPrev->type, selPrev->data, (size_t) nd.tok * R, (size_t) (nd.tok + 1) * R, pv.data());
+            vDSP_vmul(pv.data(), 1, latGate.data() + (size_t) i * R, 1, pv.data(), 1, R);
+        }
         float sc[16], mx = -INFINITY;
         for (int c = 0; c < K; ++c) {
             const int32_t t = latCand[(size_t) i * K + c];
-            dequant_range(selNext->type, selNext->data, (size_t) t * R, (size_t) (t + 1) * R, sv.data());
             float dot = 0;
-            vDSP_dotpr(sv.data(), 1, pv.data(), 1, &dot, R);
+            if (fastQ8) dot = sel_dot_q8(selNext->data, (size_t) t, R, pv.data());
+            else {
+                dequant_range(selNext->type, selNext->data, (size_t) t * R, (size_t) (t + 1) * R, sv.data());
+                vDSP_dotpr(sv.data(), 1, pv.data(), 1, &dot, R);
+            }
             sc[c] = dot + latUnary[(size_t) i * K + c];
             mx = std::max(mx, sc[c]);
         }
@@ -1282,6 +1686,7 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     while (common < seq.size() && common < tokens.size() && seq[common] == tokens[common]) ++common;
     flush(true);
     compact();
+    ensure_kv((int) tokens.size() + 1024);
     tm = EngineTimings{};
     // The caches are indexed by position, so going back is free.  At least the last prompt token is
     // evaluated (again) to produce logits.
@@ -1290,15 +1695,19 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
         fprintf(stderr, "engine: rollback %zu -> %zu tokens (common prefix %zu)\n", seq.size(), keep, common);
     seq.resize(keep);
     passN = 0;
+    lastPassAcc = 0;
+    curPassAcc = 0;
     const size_t start = keep;
     const int total = (int) (tokens.size() - start);
     tm.prompt_cached = (int) start;
     int done = 0;
     while (done < total) {
         const int left = total - done;
-        // A batch costs ~0.3 s before its first token (the layer weights are expanded to FP16): short tails go
-        // through generation passes instead.
-        const bool viaDecode = left <= 2 * BMAX || (passCost[BMAX] > 0 && (float) ((left + BMAX - 1) / BMAX) * passCost[BMAX] < 300.0f);
+        // With persistent Hadamard INT8 weights, prefill has zero weight-expansion overhead so 33+ token
+        // turns run faster through forward_batch; <= BMAX tokens run in one single decode pass.
+        const bool viaDecode = (fastPrefill && !dumpF)
+            ? (left <= BMAX)
+            : (left <= 2 * BMAX || (passCost[BMAX] > 0 && (float) ((left + BMAX - 1) / BMAX) * passCost[BMAX] < 300.0f));
         const int n = viaDecode ? std::min(BMAX, left) : std::min(NB_, left);
         const bool last = done + n == total;
         const double tb = now_s();
@@ -1317,6 +1726,7 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
         tm.prompt_ms = (now_s() - t0) * 1e3;
         if (!last && progress && !progress(done, total)) return false;
     }
+    ng_advance();
     tm.prompt_ms = (now_s() - t0) * 1e3;
     return true;
     }
@@ -1326,6 +1736,7 @@ void EngineImpl::append(int32_t token) {
     if ((int) seq.size() >= opt.max_ctx) throw std::runtime_error("engine: context is full");
     if (token < 0 || token >= hp.vocab) throw std::runtime_error("engine: append() takes vocabulary tokens only");
     touch_use();
+    ng_advance();
     const int pos = (int) seq.size();
     if (dryOn) {
         for (DryTree & t : dry) {
@@ -1348,6 +1759,7 @@ void EngineImpl::append(int32_t token) {
         if (hit >= 0) {
             curRow = hit;
             pathRows.push_back(hit);
+            ++curPassAcc;
             ++statAccepted;
             ++statAc[passDep[hit]];
             if (statOn) fprintf(stderr, "[draft] row %d depth %d p=%.3f accepted\n", hit, passDep[hit], passProb[hit]);
@@ -1356,6 +1768,8 @@ void EngineImpl::append(int32_t token) {
         }
         if (statOn) fprintf(stderr, "[draft] no node for the token after row %d (depth %d)\n", curRow, passDep[curRow]);
     }
+    lastPassAcc = curPassAcc;
+    curPassAcc = 0;
     @autoreleasepool {
         int32_t toks[BMAX];
         int par[BMAX];
@@ -1366,32 +1780,141 @@ void EngineImpl::append(int32_t token) {
         const int nb = hasDraft && opt.draft > 0 ? std::min(dp.block, room) : 1;
         const double td = now_s();
         if (nb > 1) {
-            // The candidates to verify: the most probable nodes of the tree the selector's scores define over the
-            // drafter's candidates, or (MG_TREE=0) its best chain.  A node is consumed only if the tokens on its
-            // whole path are right; verify the number of nodes that maximizes expected tokens per second, every
-            // size of pass having its measured cost.
             std::vector<TNode> nodes;
             const int budget = std::min(std::min(opt.draft + 1, room), BMAX);
             auto choose = [&](float cost0, float * rateOut) {
                 float expect = 1.0f, bestRate = 1.0f / (cost0 + passCost[1]);
                 int take = 0;
                 for (int i = 1; i < (int) nodes.size(); ++i) {
-                    expect += std::min(1.0f, nodes[i].prob * draftBias);
+                    const float cal = (nodes[i].rank == 0 || nodes[i].rank >= 16) ? 1.0f : powf(0.85f, (float) nodes[i].depth);
+                    expect += std::min(1.0f, nodes[i].prob * cal * draftBias);
                     const float rate = expect / (cost0 + passCost[i + 1]);
                     if (rate > bestRate) { bestRate = rate; take = i; }
                 }
                 *rateOut = bestRate;
                 return take;
             };
+
+            int32_t tail[32];
+            int tailLen = 0;
+            const int tStart = std::max(0, pos - 31);
+            for (int i = tStart; i < pos; ++i) tail[tailLen++] = seq[i];
+            tail[tailLen++] = token;
+            int matchLen = 0;
+            const int matchPos = lookupOn ? ng_lookup(tail, tailLen, pos, &matchLen) : -1;
+
             int take = -1;
             float rate = 0;
+            // Zero-drafter-cost burst when actively copying verbatim multi-line code spans from context
+            if (treeOn && lookupOn && !dryOn && matchPos >= 0 && matchLen >= 16 && lastPassAcc >= 10 && matchPos + 4 < pos) {
+                nodes.clear();
+                nodes.push_back({token, -1, 0, 0, 1.0f});
+                float pJoint = 1.0f;
+                for (int k = 0; (int) nodes.size() < budget && matchPos + 1 + k < pos; ++k) {
+                    const int32_t ct = seq[matchPos + 1 + k];
+                    if (ct < 0 || ct >= hp.vocab) break;
+                    pJoint *= 0.93f;
+                    nodes.push_back({ct, k, k + 1, 0, pJoint});
+                }
+                if ((int) nodes.size() >= 8) take = choose(0.0f, &rate);
+            }
             if (take < 0) {
                 int32_t d[16];
                 float p[16];
-                const int nd = draft_block(token, pos, nb, d, p);
+                const int nd = draft_block(token, pos, nb, treeOn ? nullptr : d, treeOn ? nullptr : p);
                 if (dryOn) { dry.emplace_back(); build_tree(token, 64, dry.back().nodes); dry.back().cur = 0; }
-                if (treeOn) build_tree(token, budget, nodes);
-                else {
+                if (treeOn) {
+                    build_tree(token, budget, nodes);
+                    if (lookupOn && budget > 8) {
+                        bool grafted = false;
+                        // 1) Extend DFlash's deepest high-confidence chain leaf beyond depth 15 up to budget - 1
+                        int bestLeaf = -1;
+                        for (int i = 1; i < (int) nodes.size(); ++i) {
+                            if (nodes[i].depth == latN && nodes[i].prob >= 0.12f) {
+                                if (bestLeaf < 0 || nodes[i].prob > nodes[bestLeaf].prob) bestLeaf = i;
+                            }
+                        }
+                        if (bestLeaf > 0) {
+                            int path[32], plen = 0;
+                            for (int u = bestLeaf; u >= 0 && plen < 32; u = nodes[u].parent) path[plen++] = u;
+                            int32_t cTail[32];
+                            int cLen = 0;
+                            const int ctxNeed = std::min(pos, 32 - plen);
+                            for (int i = pos - ctxNeed; i < pos; ++i) cTail[cLen++] = seq[i];
+                            for (int i = plen - 1; i >= 0; --i) cTail[cLen++] = nodes[path[i]].tok;
+                            int cMatchLen = 0;
+                            const int cPos = ng_lookup(cTail, cLen, pos, &cMatchLen);
+                            if (cPos >= 0 && cMatchLen >= 6) {
+                                const float pStep = cMatchLen >= 10 ? 0.94f : 0.85f;
+                                int cur = bestLeaf;
+                                float curP = nodes[cur].prob;
+                                for (int k = 0; nodes[cur].depth + 1 < budget && cPos + 1 + k < pos; ++k) {
+                                    const int32_t ct = seq[cPos + 1 + k];
+                                    if (ct < 0 || ct >= hp.vocab) break;
+                                    curP = std::min(curP * pStep, nodes[cur].prob * 0.99f);
+                                    if (curP < 0.04f) break;
+                                    const int nid = (int) nodes.size();
+                                    nodes.push_back({ct, cur, nodes[cur].depth + 1, 16, curP});
+                                    cur = nid;
+                                    grafted = true;
+                                }
+                            }
+                        }
+                        // 2) Graft context suffix continuation from the root only on strong multi-token matches (>= 8 tokens)
+                        // without inflating DFlash probabilities, so DFlash's neural branches are never evicted by noisy 4-grams.
+                        if (matchPos >= 0 && matchLen >= 8) {
+                            const float pStep = matchLen >= 16 ? 0.93f : (matchLen >= 12 ? 0.86f : 0.72f);
+                            int cur = 0;
+                            float curP = matchLen >= 16 ? 0.96f : (matchLen >= 12 ? 0.85f : 0.60f);
+                            const int maxSteps = matchLen >= 16 ? std::min(budget - 1, 24) : std::min(budget - 1, 10);
+                            for (int k = 0; k < maxSteps && nodes[cur].depth + 1 < budget && matchPos + 1 + k < pos; ++k) {
+                                const int32_t ct = seq[matchPos + 1 + k];
+                                if (ct < 0 || ct >= hp.vocab) break;
+                                curP *= pStep;
+                                int found = -1;
+                                for (int j = cur + 1; j < (int) nodes.size(); ++j) {
+                                    if (nodes[j].parent == cur && nodes[j].tok == ct) { found = j; break; }
+                                }
+                                if (found >= 0) {
+                                    cur = found;
+                                    curP = std::max(curP, nodes[found].prob);
+                                } else {
+                                    const float np = std::min(curP, nodes[cur].prob * 0.99f);
+                                    if (np < 0.04f) break;
+                                    const int nid = (int) nodes.size();
+                                    nodes.push_back({ct, cur, nodes[cur].depth + 1, 16, np});
+                                    cur = nid;
+                                    curP = np;
+                                    grafted = true;
+                                }
+                            }
+                        }
+                        if (grafted) {
+                            const int sz = (int) nodes.size();
+                            std::vector<int> ord(sz - 1);
+                            for (int i = 0; i < sz - 1; ++i) ord[i] = i + 1;
+                            std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+                                if (nodes[a].prob != nodes[b].prob) return nodes[a].prob > nodes[b].prob;
+                                if (nodes[a].depth != nodes[b].depth) return nodes[a].depth < nodes[b].depth;
+                                return a < b;
+                            });
+                            const int keepN = std::min(sz, budget);
+                            std::vector<int> remap(sz, -1);
+                            remap[0] = 0;
+                            std::vector<TNode> out;
+                            out.reserve(keepN);
+                            out.push_back(nodes[0]);
+                            for (int i = 0; i < keepN - 1; ++i) {
+                                const int old = ord[i];
+                                TNode nd = nodes[old];
+                                nd.parent = remap[nd.parent];
+                                remap[old] = (int) out.size();
+                                out.push_back(nd);
+                            }
+                            nodes.swap(out);
+                        }
+                    }
+                } else {
                     nodes.clear();
                     nodes.push_back({token, -1, 0, 0, 1.0f});
                     float joint = 1.0f;
@@ -1401,7 +1924,7 @@ void EngineImpl::append(int32_t token) {
             }
             for (int i = 1; i <= take; ++i) {
                 passProb[n] = nodes[i].prob;
-                ++statDr[nodes[i].depth];
+                if (nodes[i].depth < BMAX) ++statDr[nodes[i].depth];
                 par[n] = nodes[i].parent;
                 toks[n++] = nodes[i].tok;
             }
@@ -1434,6 +1957,11 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
     if (getenv("MG_M8SG")) m8sg = atoi(getenv("MG_M8SG"));
     if (getenv("MG_M8T")) m8t = atoi(getenv("MG_M8T"));
     if (getenv("MG_FAKEPOS")) fakePos = atoi(getenv("MG_FAKEPOS"));
+    if (getenv("MG_DRAFT_Q8")) draft4 = atoi(getenv("MG_DRAFT_Q8")) == 0;
+    if (getenv("MG_LOOKUP")) lookupOn = atoi(getenv("MG_LOOKUP")) != 0;
+    const uint64_t physMem = [NSProcessInfo processInfo].physicalMemory;
+    fastPrefill = !opt.low_mem && !getenv("MG_LOW_MEM") && !getenv("MG_DUMP") && physMem >= (80ull << 30);
+
     dev = MTLCreateSystemDefaultDevice();
     if (!dev) throw std::runtime_error("engine: no Metal device");
     queue = [dev newCommandQueue];
@@ -1457,45 +1985,127 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
     // warm up: build every pipeline and fault in the scratch buffers so the first request is not slow
     {
         const double t0 = now_s();
-        std::vector<int32_t> warm(96);
-        for (size_t i = 0; i < warm.size(); ++i) warm[i] = (int32_t) (1000 + 37 * i);
+        std::vector<int32_t> warm(2112);
+        for (size_t i = 0; i < warm.size(); ++i) warm[i] = (int32_t) (1000 + (37 * i) % 30000);
         const bool p = profOn;
         profOn = false;
-        set_prompt(warm, nullptr);
-        for (int i = 0; i < 4; ++i) append(warm[i]);
-        // every size of pass and of draft block: builds the pipelines, then measures what each costs
+        const size_t tiledBytes = fmtBytes[F_Q8T] + fmtBytes[F_N4L];
+        size_t totalBytes = 0;
+        for (int f = 0; f < F_COUNT; ++f) totalBytes += fmtBytes[f];
+        const bool anyQ8 = tiledBytes > 0;
+        const bool allTiled = anyQ8 && tiledBytes == totalBytes;
+        const bool tryMm8 = anyQ8 && mm8Force != 0;
+
+        // Pre-compile all compute pipelines in parallel across CPU cores
+        struct PipeSpec { const char * name; int b, mode, fmt; };
+        std::vector<PipeSpec> specs = {
+            {"d_resnorm", -1, 0, 0}, {"d_swiglu_xs", -1, 0, 0}, {"d_reduce3", -1, 0, 0}, {"k_compact", -1, 0, 0},
+            {"k_attn_prep", -1, 0, 0}, {"k_attn_mpp", -1, 0, 0}, {"k_softcap", -1, 0, 0},
+        };
+        if (fastPrefill) {
+            specs.push_back({"k_gemm_i8", -1, 0, 0});
+            specs.push_back({"k_gemm_i8_64", -1, 0, 0});
+            specs.push_back({"k_gemm_i8_32", -1, 0, 0});
+            specs.push_back({"k_gemm_i8_h", -1, 0, 0});
+            specs.push_back({"k_gemm_i8_h64", -1, 0, 0});
+            specs.push_back({"k_gemm_i8_h32", -1, 0, 0});
+            specs.push_back({"k_resnorm_q8", -1, 0, 0});
+            specs.push_back({"k_quant_h_q8", -1, 0, 0});
+            specs.push_back({"k_act_q8", -1, 0, 0});
+        }
+        if (hasDraft) {
+            specs.push_back({"k_topk16", -1, 0, 0});
+            specs.push_back({"k_conv", -1, 0, 0});
+        }
+        if (tryMm8) {
+            if (fmtBytes[F_Q8T]) {
+                specs.push_back({"d_mm8_8", -1, 0, 0});
+                specs.push_back({"d_mm8_16", -1, 0, 0});
+                specs.push_back({"d_mm8_24", -1, 0, 0});
+                specs.push_back({"d_mm8_32", -1, 0, 0});
+            }
+            if (fmtBytes[F_N4L]) {
+                specs.push_back({"d_mm4_8", -1, 0, 0});
+                specs.push_back({"d_mm4_16", -1, 0, 0});
+                specs.push_back({"d_mm4_24", -1, 0, 0});
+                specs.push_back({"d_mm4_32", -1, 0, 0});
+            }
+        }
+        for (int n = 1; n <= BMAX; ++n) {
+            specs.push_back({"d_attn_chunk", n, 0, 0});
+            specs.push_back({"d_attn_merge", n, 0, 0});
+            if (tryMm8 && fmtBytes[F_N4L]) specs.push_back({"d_xsum", n, 0, 0});
+            if (!tryMm8 || !allTiled || n <= 2) {
+                for (int f = 0; f < F_COUNT; ++f)
+                    if (fmtBytes[f]) specs.push_back({"d_mv", n, 0, f});
+            }
+        }
+        std::vector<id<MTLComputePipelineState>> built(specs.size());
+        std::vector<std::string> errs(specs.size());
+        const PipeSpec * spData = specs.data();
+        id<MTLComputePipelineState> __strong * builtData = built.data();
+        std::string * errData = errs.data();
+        id<MTLDevice> devLocal = dev;
+        id<MTLLibrary> libLocal = lib;
+        dispatch_apply(specs.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
+            @autoreleasepool {
+                const PipeSpec s = spData[idx];
+                NSError * err = nil;
+                id<MTLFunction> fn;
+                if (s.b >= 0) {
+                    MTLFunctionConstantValues * cv = [MTLFunctionConstantValues new];
+                    const uint32_t vals[3] = {(uint32_t) s.b, (uint32_t) s.mode, (uint32_t) s.fmt};
+                    for (int i = 0; i < 3; ++i) [cv setConstantValue:&vals[i] type:MTLDataTypeUInt atIndex:i];
+                    fn = [libLocal newFunctionWithName:[NSString stringWithUTF8String:s.name] constantValues:cv error:&err];
+                } else {
+                    fn = [libLocal newFunctionWithName:[NSString stringWithUTF8String:s.name]];
+                }
+                if (!fn) { errData[idx] = std::string("engine: missing kernel ") + s.name; return; }
+                id<MTLComputePipelineState> ps = [devLocal newComputePipelineStateWithFunction:fn error:&err];
+                if (!ps) { errData[idx] = std::string("engine: pipeline ") + s.name + ": " + (err ? err.localizedDescription.UTF8String : "error"); return; }
+                builtData[idx] = ps;
+            }
+        });
+        for (const std::string & e : errs) if (!e.empty()) throw std::runtime_error(e);
+        for (size_t idx = 0; idx < specs.size(); ++idx) {
+            char key[96];
+            snprintf(key, sizeof key, "%s/%d/%d/%d", specs[idx].name, specs[idx].b, specs[idx].mode, specs[idx].fmt);
+            pipes[key] = built[idx];
+        }
+
+        const int wPos = 2048;
+        set_prompt(std::vector<int32_t>(warm.begin(), warm.begin() + wPos), nullptr);
+        for (int i = 0; i < 2; ++i) append(warm[i]);
+
         const int userDraft = opt.draft;
-        const bool anyQ8 = fmtBytes[F_Q8T] + fmtBytes[F_N4L] > 0;
         auto time_pass = [&](int n, bool mm) {
             passMm8[n] = mm;
             double best = 1e9;
             for (int r = 0; r < 2; ++r) {
                 const double t1 = now_s();
-                run_pass(warm.data() + 40, n, 40);
+                run_pass(warm.data() + wPos, n, wPos);
                 best = std::min(best, now_s() - t1);
             }
             return (float) (best * 1e3);
         };
         reset();
-        set_prompt(std::vector<int32_t>(warm.begin(), warm.begin() + 40), nullptr);
-        const bool tryMm8 = anyQ8 && mm8Force != 0;
-        for (int n = 1; n <= BMAX; ++n) {                // (the first run of a size builds its pipelines)
-            passMm8[n] = false;
-            run_pass(warm.data() + 40, n, 40);
-            if (tryMm8) { passMm8[n] = true; run_pass(warm.data() + 40, n, 40); }
-        }
-        // measured at a few sizes, interpolated between them
-        const int at[] = {1, 2, 4, 6, 8, BMAX};
+        set_prompt(std::vector<int32_t>(warm.begin(), warm.begin() + wPos), nullptr);
+        // Measure right at the hardware descriptor bucket boundaries: 1, 2, 8, 16, 24, BMAX
+        const int at[] = {1, 2, 8, 16, 24, BMAX};
         float cMv[BMAX + 1] = {}, cMm[BMAX + 1] = {};
         for (size_t k = 0; k < sizeof at / sizeof *at; ++k) {
             const int n = at[k];
-            cMv[n] = time_pass(n, false);
+            if (n > 0 && k > 0 && n <= at[k - 1]) continue;
+            const bool skipMv = tryMm8 && allTiled && n > 2 && cMm[2] <= cMv[2] * 1.15f;
+            cMv[n] = skipMv ? 1e9f : time_pass(n, false);
             cMm[n] = tryMm8 ? time_pass(n, true) : cMv[n];
             if (k == 0) continue;
             for (int m = at[k - 1] + 1; m < n; ++m) {
                 const float f = (float) (m - at[k - 1]) / (float) (n - at[k - 1]);
                 cMv[m] = cMv[at[k - 1]] + f * (cMv[n] - cMv[at[k - 1]]);
-                cMm[m] = cMm[at[k - 1]] + f * (cMm[n] - cMm[at[k - 1]]);
+                // Bucketed d_mm8/d_mm4 pays the bucket step immediately upon crossing 2->3, 8->9, 16->17, 24->25
+                if (n >= 8) cMm[m] = std::max(cMm[at[k - 1]], cMm[n] - 0.05f * (float) (n - m));
+                else cMm[m] = cMm[at[k - 1]] + f * (cMm[n] - cMm[at[k - 1]]);
             }
         }
         for (int n = 1; n <= BMAX; ++n) {
@@ -1504,12 +2114,11 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
             if (n > 1) passCost[n] = std::max(passCost[n], passCost[n - 1]);
         }
         if (hasDraft) {
-            int32_t d[BMAX]; float pr[BMAX];
-            for (int nb = 2; nb <= dp.block; ++nb) draft_block(warm[40], 40, nb, d, pr);
+            draft_block(warm[wPos], wPos, dp.block, nullptr, nullptr);
             double best = 1e9;
             for (int r = 0; r < 3; ++r) {
                 const double t1 = now_s();
-                draft_block(warm[40], 40, dp.block, d, pr);
+                draft_block(warm[wPos], wPos, dp.block, nullptr, nullptr);
                 best = std::min(best, now_s() - t1);
             }
             draftCost = (float) (best * 1e3);

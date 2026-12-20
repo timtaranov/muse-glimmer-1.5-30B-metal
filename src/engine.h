@@ -13,11 +13,12 @@ class GGUF;
 struct EngineOptions {
     int max_ctx = 262144;      // hard limit on context length (tokens)
     int batch = 4096;          // prompt-processing batch size (tokens per GPU pass)
-    int draft = 15;            // generation: max tokens drafted per pass by the DFlash draft model (0..15; 0 = off)
+    int draft = 31;            // generation: max candidate tokens verified per pass (0..31; 0 = off)
     std::string draft_model;   // optional GGUF of the model's DFlash drafter (Muse-Glimmer-1.5-30B-dflash-*.gguf)
     int keep_wired_s = 1800;   // keep GPU memory wired this long after the last request (0 = never unwire)
     int keep_warm_s = 600;     // keep the GPU out of its idle power state this long after the last request
                                // (a ~20 us workload every 100 ms; 0 = off)
+    bool low_mem = false;      // skip persistent INT8 prefill weights (~25 GB saved; slower prompt processing)
     bool verbose = false;
 };
 
