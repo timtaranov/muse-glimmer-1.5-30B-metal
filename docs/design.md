@@ -1,8 +1,169 @@
 # Design, measurements and validation
 
-Background for [README.md](../README.md): what limits the speed, how the engine works, where the
-code is, and how it was checked against llama.cpp. All numbers are from one machine, an M5 Max
+Background for [README.md](../README.md): the measurements in detail, memory use, how to run the
+server, what limits the speed, how the engine works, where the code is, and how it was checked
+against llama.cpp. All numbers are from one machine, an M5 Max
 with 128 GB, measured on 2026-12-19 against the llama.cpp checkout next to this folder.
+
+## Measurements
+
+The tables in the README were measured through the chat API (`reasoning_effort: low`, 200–500
+generated tokens per request), each model file with the Q8_0 drafter. llama.cpp (the
+`llama-server` build in `../llama.cpp`, all layers on the GPU) ran on the same files and requests
+with the same drafter: `--spec-type draft-dflash --spec-draft-n-max 3 -fa on -ctk q8_0 -ctv q8_0`.
+Prompt speeds are the mean of two runs for this server and one run for llama.cpp. Each generation
+request ran with greedy and with default sampling (temperature 1); a cell is the mean of those,
+over two runs for this server and one for llama.cpp.
+
+- **Generation varies a lot** with the text and with how warm the machine is: the four
+  measurements behind a cell are mostly within 10–25% of it, and those of the Q8_0 row after the
+  34K-token file ran from 54 to 102 tok/s. By file, the requests gave 57–153 tok/s on
+  `UD-Q4_K_XL` and 54–113 on `Q8_0`.
+- **Why it varies:** a generation pass reads every weight once whatever it computes, and checks
+  up to 31 candidate tokens for that price. A pass of up to 16 tokens takes 39–43 ms with
+  Q4_K_XL and 57–61 ms with Q8_0; one of 17–32 tokens 50–59 and 68–77 ms. The drafter runs in
+  7–8 ms and proposes 16 candidates for each of the next 15 positions; the pass checks the tree
+  of them that is expected to yield the most tokens per second. Predictable text (edits,
+  boilerplate, step-by-step arithmetic) gets about 6–8 tokens per pass, prose about 3.
+- **Copying:** when the model reproduces a stretch of its context word for word, the candidates
+  come from the context itself and the drafter is skipped: 300 tokens of an 11K-token file came
+  back in about 10 passes, at 400 (Q8_0) and 510 (Q4_K_XL) tok/s.
+- **Without the drafter** the files generate at 26 (Q4_K_XL) and 18 (Q8_0) tok/s; llama.cpp does
+  33 and 18.
+- **IQ2_XXS:** half of its weights are not a plain 4-bit code, so its multi-token passes use a
+  slower kernel. On the benchmark requests it generates at 42–74 tok/s, llama.cpp at 35–59
+  (0.9–1.4x).
+- **Prompt processing** is 2.4–3.0x llama.cpp in 8 bits. At full precision (`--low-mem`, and
+  always on Macs with less than 80 GB) it is 700–900 tok/s, 1.0–1.3x llama.cpp.
+- **Follow-up turns** reuse the cached conversation whatever was edited: the caches are indexed
+  by position, so going back costs nothing. Adding 50–300 tokens to a cached conversation takes
+  0.08–0.25 s before the first token; up to 32 new tokens take one generation pass.
+- **Sampling temperature matters for speed:** a candidate is used only if it is the token that
+  gets sampled, so lower temperatures usually accept more.
+- **Against v0.1.0 of this server:** prompt processing is 2.0–2.4x faster (it was 660–960
+  tok/s). Generation is 0–10% faster over the benchmark as a whole: passes and drafts got cheaper,
+  the number of tokens accepted per pass is unchanged.
+
+## Model files and memory
+
+- **Which file:** `UD-Q4_K_XL` is the fastest, `Q8_0` the most faithful and about 20% slower.
+  `UD-IQ2_XXS` loads but generates slower than Q4_K_XL. NVFP4 files (model and drafter) are
+  refused, and so is the Q4_K_M image encoder, which stores Q4_1 tensors. Any model file works
+  with the Q8_0 drafter.
+- **Weights:** memory use is about the size of the model file (IQ2_XXS and Q4_K files up to 60%
+  more: 2–3 bit weights are held as 4-bit, 4-bit ones with a little padding), plus ~2 GB for the
+  drafter (held as 4-bit) and 2–4 GB for the image encoder.
+- **8-bit copies:** on Macs with 80 GB or more, add 25 GB for
+  [8-bit prompt processing](#8-bit-prompt-processing), whatever the model file. `--low-mem` does
+  without them.
+- **Context:** the attention cache takes 73 KB per token of context with the drafter (53 KB
+  without): 0.75 GB at 10K tokens, 7.3 GB at 100K.
+
+## Running the server
+
+For a coding agent on another machine, start the server with `--host 0.0.0.0 --api-key KEY`.
+
+Endpoints: `/v1/chat/completions` (streaming, tools, `reasoning_content`), `/v1/completions`,
+`/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/apply-template`. Responses carry a
+llama.cpp-style `timings` object. One request runs at a time; others queue.
+
+The server listens on localhost only by default. `--api-key` adds a bearer-token check, but it
+is a plain HTTP server meant for local use: put it behind a proxy before exposing it to a network.
+
+`./run.sh [options]` rebuilds if sources changed and then starts the server. It looks in
+`./models/` and next to this folder for these files, unless told otherwise:
+
+| File | Role | Option / variable to choose another |
+|---|---|---|
+| `Muse-Glimmer-1.5-30B-Q8_0.gguf` | the model | `--model`, `MUSE_MODEL` |
+| `Muse-Glimmer-1.5-30B-dflash-Q8_0.gguf` | drafter | `--draft-model`, `MUSE_DRAFT` |
+| `Muse-Glimmer-1.5-30B-mmproj-BF16.gguf` | image encoder | `--mmproj`, `MUSE_MMPROJ` |
+
+So `./run.sh --verbose --model ../Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` starts the fast file with
+drafter and encoder. Startup takes 9–20 seconds once the files are in the page cache (Q4_K_XL
+9, Q8_0 and IQ2_XXS about 20): loading the weights, making their 8-bit copies, building GPU
+pipelines and measuring what generation passes cost on this machine.
+
+## Chat behaviour
+
+- Sampling defaults come from the model file: temperature 1.0, top-k 64, top-p 0.95.
+- The model always reasons. `reasoning_effort` `low` / `medium` / `high` / `xhigh` set its
+  "reasoning strength" to 8 / 32 / 256 / 512 (default `xhigh`; `minimal` and `max` are aliases of
+  the ends). There is no off switch in the model's template: `"enable_thinking": false` and
+  `"reasoning_effort": "none"` mean `low`.
+- The model addresses each message to a recipient. Messages to itself are returned as
+  `reasoning_content`; interim updates and the final answer as `content`; tool invocations as
+  `tool_calls`, with arguments typed by the tool's JSON schema.
+- `max_tokens` counts the message headers the model writes (3 tokens per message). The system
+  message the template always adds is about 150 tokens.
+- `tool_choice` other than `none`, and `response_format`, are not enforced: there is no
+  grammar-constrained output. A JSON schema in `response_format` is shown to the model.
+- Extra request fields (top level or in `chat_template_kwargs`): `current_date` (default today),
+  `cutoff_date`, `enable_thinking`, `add_generation_prompt`.
+- Special-token text inside request content is never treated as a control token.
+
+## Images
+
+With an image encoder loaded (`--mmproj`), send images as base64 `data:` URLs in the usual OpenAI
+form:
+
+```json
+{"role": "user", "content": [
+  {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}},
+  {"type": "text", "text": "What is in this picture?"}]}
+```
+
+Any format macOS can decode works. An image costs one token per 28 × 28 pixels plus two: 258
+tokens for 448 × 448, 1,026 for 896 × 896. Larger images are scaled down to `--image-max-tokens`
+(default 1024, up to 4096); small images are not enlarged. Encoding takes 0.03 s for 16 tokens,
+0.11 s for 256, 0.5 s for 1,024 and 4.3 s for 4,095; after that the image is part of the cached
+conversation. The BF16 and Q8_0 encoder files load; the Q4_K_M one does not (it stores Q4_1
+tensors).
+
+## 8-bit prompt processing
+
+On Macs with 80 GB or more, prompts are processed with a second copy of the weights rounded to
+8 bits, and with activations rounded to 8 bits too, using the integer matrix multiply that
+Metal 4.1 added. Both are rotated first (a Hadamard transform) so that rounding loses less. That
+makes prompt processing 2.3–2.6 times faster than at full precision and is what the prompt
+speeds in the README are. It is on by default and has a cost in accuracy:
+
+- **What is affected:** the attention cache that a prompt leaves behind is slightly different
+  from the exact one, and everything generated afterwards reads it. Generation itself always
+  uses the weights of the model file as they are, and new text of up to 32 tokens is processed
+  exactly.
+- **How much:** after a 2,035-token prompt the logits differ from llama.cpp's by 2.4–2.5% RMS
+  with Q8_0 and Q4_K_XL (KL divergence 0.002–0.004) and by 3.7% with IQ2_XXS (KL 0.04). At full
+  precision the same comparison gives 0.4–0.8% (KL below 0.0004).
+- **What it does to the text:** the first 48 greedy tokens were the same as llama.cpp's on every
+  file. Over a longer run the text does part from what full precision gives: in one test of
+  400 greedy tokens (Q8_0) it was the same for 80 tokens and different after that, as it would
+  be after any small change of the logits.
+- **It is less repeatable:** the same conversation gives slightly different logits depending on
+  how much of it was already cached, since cached and new parts may have gone through different
+  arithmetic. Four ways of arriving at the same 2K-token prompt differed by 0.7–10% RMS (the
+  most likely token was the same in each); at full precision they agree to 0.03–0.13%.
+- **To turn it off** start the server with `--low-mem` (or set `MG_LOW_MEM=1`): prompts run at
+  full precision at 700–900 tok/s and the server takes 25 GB less memory.
+
+## Limitations in detail
+
+- One model architecture, one conversation, one request at a time. Text and images only: video
+  parts return 400. Images must be sent inline (base64).
+- Output follows llama.cpp closely but not bit for bit. Against llama.cpp with a full-precision
+  attention cache, logits differ by 0.04–0.8% RMS at full precision (`--low-mem`) and by 1.4–3.7%
+  with the default [8-bit prompt processing](#8-bit-prompt-processing). Greedy continuations of
+  48 tokens were identical to llama.cpp's in every run tried, either way (Q8_0 at 51 and 2,035
+  tokens of prompt, Q4_K_XL and IQ2_XXS at 2,035). The `llama-server` setup used for the
+  [measurements](#measurements) has an 8-bit attention cache, so its text differs from both.
+- Tested to 34K tokens of context. Longer contexts should work up to `--ctx` but were not run.
+- The output parser was written from llama.cpp's parser for this model and tested on scripted
+  output and by hand on the real model, not differentially against llama.cpp.
+- Image embeddings are within 1–5% RMS of llama.cpp's for most images (23% on one two-window
+  image). llama.cpp's own CPU and GPU backends differ from each other by as much: a few tokens
+  carry very large activations in the last encoder blocks.
+- Not done: NVFP4 files; a fast multi-token pass for IQ2 and IQ3 files (8-bit and plain 4-bit
+  weights go through Apple's integer matrix multiply, those formats do not).
 
 ## The model
 
@@ -223,6 +384,7 @@ accepted).
   under jinja2, no mismatch; a rendered chat prompt has the same 154 tokens as llama-server's.
 - **Image encoder:** token counts match for nine image shapes; per-block activations agree to
   0.05–0.2% through block 28; final embeddings differ by 1–5% RMS for most images and 23% for one,
-  as much as llama.cpp's CPU and GPU backends differ from each other (see the README).
+  as much as llama.cpp's CPU and GPU backends differ from each other (see
+  [Limitations in detail](#limitations-in-detail)).
 - **End to end:** chat, streaming, a tool-call round trip and an image description were run by
   hand against the real model; the image description again on both prompt paths.
