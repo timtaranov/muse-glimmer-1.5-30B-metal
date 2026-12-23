@@ -5,12 +5,12 @@ A single-model inference server for
 with an OpenAI-compatible API, tool calls and image input.
 It is written from scratch for this one model and for Metal: it does not link llama.cpp or ggml.
 
-On the machine it was built on (M5 Max, 128 GB) it processes prompts at 1,250–2,040 tokens per
-second and, with the model's DFlash drafter, generates at 43–108 tokens per second, depending on
+On the machine it was built on (M5 Max, 128 GB) it processes prompts at 1,230–2,040 tokens per
+second and, with the model's DFlash drafter, generates at 41–118 tokens per second, depending on
 the model file, the context length and how predictable the text is. On the same files and requests
 llama.cpp with the same drafter does 450–710 and 26–45.
 
-![Speed on an M5 Max by model file, with llama.cpp in brackets. Q8_0: prompt processing 1,250–2,030 tok/s (620–710), generation 47–76 (26–39). UD-Q4_K_XL: 1,250–2,040 (450–670), 55–108 (28–43). UD-IQ2_XXS: 1,590–2,040 (600–700), 43–57 (36–45).](docs/speed.png)
+![Speed on an M5 Max by model file, with llama.cpp in brackets. Q8_0: prompt processing 1,260–2,030 tok/s (620–710), generation 52–86 (26–39). UD-Q4_K_XL: 1,230–2,040 (450–670), 70–118 (28–43). UD-IQ2_XXS: 1,650–2,030 (600–700), 41–55 (36–45).](docs/speed.png)
 
 *Lowest to highest figure over 2.4K–100K tokens of context, both with the drafter. 100K was not run
 with UD-IQ2_XXS, nor with llama.cpp on Q8_0; the full tables are under [Speed](#speed).*
@@ -92,7 +92,7 @@ IQ4_NL, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XXS, NVFP4. A file that uses any other format
 | `--draft N` | 31 | Max candidate tokens verified per generation pass (0–31). They are verified, so the output is the same for any N; 0 turns drafting off |
 | `--low-mem` | off | Make the 8-bit weight copies for prompts block by block instead of keeping them: 25 GB less memory, prompts 10–20% slower. Macs with less than 80 GB always run this way |
 | `--precise` | off | Process prompts at full precision instead of [in 8 bits](docs/design.md#8-bit-prompt-processing): output closer to llama.cpp's, 25 GB less memory, prompts at less than half the speed |
-| `--kv8` | off | 8-bit attention cache: half the memory per token of context, slightly less accurate |
+| `--kv8` | off | 8-bit attention cache: half the memory per token of context, slightly less accurate. Long prompts run slightly faster (about 3–5% at 40K tokens); short prompts and generation do not |
 | `--sessions N` | 3 | Conversations kept in memory while other requests run, so that returning to one is fast (0 = off) |
 | `--mmproj PATH` | `$MUSE_MMPROJ` | Image encoder: accept images in chat requests |
 | `--image-max-tokens N` | 1024 | Scale larger images down to N tokens (4–4096) |
@@ -118,31 +118,31 @@ Prompt processing, by prompt length in tokens:
 
 | File | 2.4K context | llama.cpp | 40K context | llama.cpp | 100K context | llama.cpp |
 |---|---|---|---|---|---|---|
-| `Q8_0` | **2,030 tok/s** | 670–710 tok/s | **1,590 tok/s** | 620–640 tok/s | **1,250 tok/s** | not run |
-| `UD-Q4_K_XL` | **2,040 tok/s** | 640–670 tok/s | **1,650 tok/s** | 550–610 tok/s | **1,250 tok/s** | 450 tok/s |
-| `UD-IQ2_XXS` | **2,040 tok/s** | 640–700 tok/s | **1,590 tok/s** | 600–620 tok/s | not run | not run |
+| `Q8_0` | **2,030 tok/s** | 670–710 tok/s | **1,610 tok/s** | 620–640 tok/s | **1,260 tok/s** | not run |
+| `UD-Q4_K_XL` | **2,030–2,040 tok/s** | 640–670 tok/s | **1,600–1,650 tok/s** | 550–610 tok/s | **1,230 tok/s** | 450 tok/s |
+| `UD-IQ2_XXS` | **2,030 tok/s** | 640–700 tok/s | **1,650 tok/s** | 600–620 tok/s | not run | not run |
 
 Generation after that prompt, with the DFlash drafter on both sides (range over the two requests):
 
 | File | 2.4K context | llama.cpp | 40K context | llama.cpp | 100K context | llama.cpp |
 |---|---|---|---|---|---|---|
-| `Q8_0` | **61–76 tok/s** | 36–39 tok/s | **61–75 tok/s** | 26–37 tok/s | **47–62 tok/s** | not run |
-| `UD-Q4_K_XL` | **80–99 tok/s** | 41–43 tok/s | **66–108 tok/s** | 28–40 tok/s | **55–97 tok/s** | 28–35 tok/s |
-| `UD-IQ2_XXS` | **45–48 tok/s** | 43–45 tok/s | **43–57 tok/s** | 36–44 tok/s | not run | not run |
+| `Q8_0` | **58–86 tok/s** | 36–39 tok/s | **52–73 tok/s** | 26–37 tok/s | **54–61 tok/s** | not run |
+| `UD-Q4_K_XL` | **78–93 tok/s** | 41–43 tok/s | **70–118 tok/s** | 28–40 tok/s | **90–110 tok/s** | 28–35 tok/s |
+| `UD-IQ2_XXS` | **49–55 tok/s** | 43–45 tok/s | **41–55 tok/s** | 36–44 tok/s | not run | not run |
 
 The same without a drafter:
 
 | File | 2.4K context | llama.cpp | 40K context | llama.cpp |
 |---|---|---|---|---|
-| `Q8_0` | 18–19 tok/s | 19 tok/s | 18 tok/s | 18 tok/s |
-| `UD-Q4_K_XL` | 24–26 tok/s | 32–33 tok/s | 24–26 tok/s | 28–29 tok/s |
-| `UD-IQ2_XXS` | 25–26 tok/s | 35–37 tok/s | 23–25 tok/s | 30–32 tok/s |
+| `Q8_0` | 19 tok/s | 19 tok/s | 18–19 tok/s | 18 tok/s |
+| `UD-Q4_K_XL` | 30–31 tok/s | 32–33 tok/s | 28–30 tok/s | 28–29 tok/s |
+| `UD-IQ2_XXS` | 26 tok/s | 35–37 tok/s | 23–25 tok/s | 30–32 tok/s |
 
 - **Prompt processing is 2.5–3.2x llama.cpp.** It runs in 8 bits, which is not exact; `--precise`
-  selects full precision at about 950 tok/s ([details](docs/design.md#8-bit-prompt-processing)).
-- **The drafter is what makes generation fast:** 1.9–2.8x llama.cpp with Q4_K_XL and 1.6–2.3x with
-  Q8_0, both programs using it. Without one this server is no faster than llama.cpp, and slower with
-  Q4_K_XL and IQ2_XXS.
+  selects full precision at about 1,000 tok/s ([details](docs/design.md#8-bit-prompt-processing)).
+- **The drafter is what makes generation fast:** 1.8–3.7x llama.cpp with Q4_K_XL and 1.5–2.4x with
+  Q8_0, both programs using it. Without one this server is about as fast as llama.cpp, and slower with
+  IQ2_XXS.
 - **It depends on the text:** edits, boilerplate and step-by-step arithmetic are fastest, prose is
   slowest, and text copied from the context comes back at 400 tok/s or more.
 - **IQ2_XXS is not the fast file here.** Use Q4_K_XL or Q8_0.

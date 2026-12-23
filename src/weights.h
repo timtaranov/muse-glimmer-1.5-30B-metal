@@ -32,7 +32,7 @@
 
 namespace mg {
 
-enum Fmt : int { F_H = 0, F_Q8 = 1, F_N4 = 2, F_N4T = 3, F_N5 = 4, F_T2 = 5, F_Q8S = 6, F_N4X = 7, F_N4D = 8, F_Q8T = 9, F_N4L = 10, F_COUNT = 11 };
+enum Fmt : int { F_H = 0, F_Q8 = 1, F_N4 = 2, F_N4T = 3, F_N5 = 4, F_T2 = 5, F_Q8S = 6, F_N4X = 7, F_N4D = 8, F_Q8T = 9, F_N4L = 10, F_Q4KT = 11, F_COUNT = 12 };
 
 inline size_t fmt_row_bytes(int fmt, size_t K) {
     switch (fmt) {
@@ -41,13 +41,14 @@ inline size_t fmt_row_bytes(int fmt, size_t K) {
         case F_N5: return K / 2 + K / 4;
         case F_T2: return K / 4 + K / 32;
         case F_Q8S: return K + K / 8;
+        case F_Q4KT: return (K / 256) * 148;
         default: return K / 2 + K / 8;
     }
 }
 
 inline const char * fmt_name(int fmt) {
     static const char * n[] = {"fp16", "8-bit", "4-bit", "4-bit (codebook)", "5-bit", "2-bit", "8-bit (16-weight scales)", "4-bit (IQ3_XXS codebook)",
-                               "4-bit (IQ2_S codebook)", "8-bit (tiled)", "4-bit (tiled)"};
+                               "4-bit (IQ2_S codebook)", "8-bit (tiled)", "4-bit (tiled)", "4-bit Q4_K (tiled)"};
     return n[fmt];
 }
 

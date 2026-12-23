@@ -95,7 +95,14 @@ const int BMAX = MG_BMAX;  // max tokens per generation pass
 const int CHUNK_KEYS = 1024;
 const float POST_EPS = 1e-8f;   // epsilon of the norms after attention and after the FFN
 
-static inline const char * mm_kname(bool n4, int Bn) {
+static inline const char * mm_kname(int fmt, int Bn) {
+    if (fmt == F_Q4KT) {
+        if (Bn <= 8) return "d_mm4k_8";
+        if (Bn <= 16) return "d_mm4k_16";
+        if (Bn <= 24) return "d_mm4k_24";
+        return "d_mm4k_32";
+    }
+    const bool n4 = (fmt == F_N4L);
     if (Bn <= 8) return n4 ? "d_mm4_8" : "d_mm8_8";
     if (Bn <= 16) return n4 ? "d_mm4_16" : "d_mm8_16";
     if (Bn <= 24) return n4 ? "d_mm4_24" : "d_mm8_24";
@@ -202,6 +209,36 @@ static inline float sel_dot_q8(const uint8_t * src, size_t tok, int R, const flo
         for (int k = 0; k < 32; ++k) bs += (float) q[k] * pv[b * 32 + k];
         sum += d * bs;
     }
+    return sum;
+#endif
+}
+
+static inline void sel_decode_mul_bf16(const uint8_t * src, size_t tok, int R, const float * gate, float * pv) {
+    const uint16_t * q = (const uint16_t *) (src + tok * (size_t) R * 2);
+#if defined(__aarch64__)
+    for (int i = 0; i < R; i += 4) {
+        const float32x4_t vf = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(q + i), 16));
+        vst1q_f32(pv + i, vmulq_f32(vf, vld1q_f32(gate + i)));
+    }
+#else
+    for (int i = 0; i < R; ++i) { uint32_t u = (uint32_t) q[i] << 16; float f; memcpy(&f, &u, 4); pv[i] = f * gate[i]; }
+#endif
+}
+
+static inline float sel_dot_bf16(const uint8_t * src, size_t tok, int R, const float * pv) {
+    const uint16_t * q = (const uint16_t *) (src + tok * (size_t) R * 2);
+#if defined(__aarch64__)
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+    for (int i = 0; i < R; i += 8) {
+        const float32x4_t v0 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(q + i), 16));
+        const float32x4_t v1 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(q + i + 4), 16));
+        acc0 = vfmaq_f32(acc0, v0, vld1q_f32(pv + i));
+        acc1 = vfmaq_f32(acc1, v1, vld1q_f32(pv + i + 4));
+    }
+    return vaddvq_f32(vaddq_f32(acc0, acc1));
+#else
+    float sum = 0.0f;
+    for (int i = 0; i < R; ++i) { uint32_t u = (uint32_t) q[i] << 16; float f; memcpy(&f, &u, 4); sum += f * pv[i]; }
     return sum;
 #endif
 }
@@ -404,6 +441,7 @@ private:
     bool fastPrefill = false;
     bool onTheFlyI8 = false;              // --low-mem: on-the-fly packed -> Hadamard INT8 into single scratch PMat
     bool kv8 = false;                     // --kv8: INT8 attention KV cache
+    bool skAttn = true;                   // MG_SK_ATTN=0/1: Split-K=2 on L.OUT / L.IN (default on)
     bool draft4 = true;
     PMat scratchP;                        // reusable INT8 Hadamard scratch for onTheFlyI8
     std::vector<LayerW> layers;
@@ -486,7 +524,7 @@ private:
 
     // scratch
     int NB_ = 0;
-    id<MTLBuffer> bCur, bXh, bP, bOh, bA, bH, bAct, bQG, bRope, bRope2, bFeat, bLogits, bDummy;
+    id<MTLBuffer> bCur, bXh, bP, bOh, bA, bH, bAct, bQG, bQGS, bRope, bRope2, bFeat, bLogits, bDummy;
     id<MTLBuffer> bXQ, bXSPf, bFeatQ;
     id<MTLBuffer> bDCur, bDXh, bDAct, bDP, bDA, bDQG, bDRope, bDRope2, bDGU, bDFeat, bPart;
     id<MTLBuffer> bXS, bXS2;
@@ -659,7 +697,7 @@ void EngineImpl::xhad(const Mat & M, uint32_t ks, PMat & dst) {
         const Seg & sg = M.segs[i];
         if (i > 0) par();
         XHadArgs a{sg.rows, M.K, ks, sg.row0};
-        const char * kn = (sg.fmt == F_N4L) ? "k_xhad_n4l" : "k_xhad_q8t";
+        const char * kn = (sg.fmt == F_Q4KT) ? "k_xhad_q4kt" : (sg.fmt == F_N4L) ? "k_xhad_n4l" : "k_xhad_q8t";
         groups(kn, a, {B(M.buf, sg.off), B(dst.q), B(dst.sc)}, sg.rows, 1, 256);
     }
 }
@@ -769,7 +807,7 @@ Mat EngineImpl::load_mat(const std::vector<const GGTensor *> & ts, uint32_t K, P
         const uint32_t rows = (uint32_t) t->dims[1];
         int fmt = force4 ? F_N4 : native_fmt(t->type, K, force8);
         if (fmt == F_Q8 && tiled && rows % m8t == 0) fmt = F_Q8T;
-        if (fmt == F_N4 && tiled && rows % m8t == 0) fmt = F_N4L;
+        if (fmt == F_N4 && tiled && rows % m8t == 0) fmt = (t->type == GG_Q4_K && K % 256 == 0) ? F_Q4KT : F_N4L;
         if (M.segs.empty() || M.segs.back().fmt != fmt) {
             off = (off + 15) & ~(size_t) 15;
             Seg sg;
@@ -815,6 +853,39 @@ Mat EngineImpl::load_mat(const std::vector<const GGTensor *> & ts, uint32_t K, P
                                              psBase + gr * pNb + u,
                                              t1.data(), t2.data());
                     }
+                }
+                if (fmt == F_Q4KT) {
+                    // Compact 4.625 bpw tiled Q4_K: per super-block {64 x half2(d, -dmin), 8 x {64 x uchar2(s6, m6), 64 x 16B nibbles}}
+                    const size_t T = (size_t) m8t, nsb = K / 256;
+                    const size_t unitB = T * 18, sbB = T * 4 + 8 * unitB;
+                    uint8_t * tile = dst + (r / T) * (nsb * sbB);
+                    const size_t ri = r % T;
+                    for (size_t sb = 0; sb < nsb; ++sb) {
+                        const uint8_t * blk = src + ((r * K) / 256 + sb) * 144;
+                        uint8_t * sbDst = tile + sb * sbB;
+                        put_half(sbDst + ri * 4, half_at(blk));
+                        put_half(sbDst + ri * 4 + 2, -half_at(blk + 2));
+                        const uint8_t * sc = blk + 4;
+                        const uint8_t * ql = blk + 16;
+                        for (int j = 0; j < 4; ++j) {
+                            for (int h = 0; h < 2; ++h) {
+                                const int iu = j * 2 + h;
+                                uint8_t s6, m6;
+                                k4_scale_min(iu, sc, &s6, &m6);
+                                uint8_t * uDst = sbDst + 4 * T + (size_t) iu * unitB;
+                                uDst[ri * 2] = s6;
+                                uDst[ri * 2 + 1] = m6;
+                                uint8_t nib[16];
+                                pack_nibbles32(ql + j * 32, h * 4, nib);
+                                uint8_t * o = uDst + 2 * T + ri * 16;
+                                for (int l = 0; l < 8; ++l) {
+                                    o[l] = (uint8_t) ((nib[2 * l] & 15) | ((nib[2 * l + 1] & 15) << 4));
+                                    o[8 + l] = (uint8_t) ((nib[2 * l] >> 4) | ((nib[2 * l + 1] >> 4) << 4));
+                                }
+                            }
+                        }
+                    }
+                    continue;
                 }
                 if (fmt == F_N4L) {
                     // tiled 4-bit: per unit {64 x (a, b), 64 x 16 bytes}, nibbles re-packed in element order
@@ -874,7 +945,7 @@ void EngineImpl::load_weights(const GGUF & g) {
     head = load_mat({&g.get("output.weight")}, D);
     check(head, hp.vocab, "output.weight");
     if (hasDraft) {
-        if (draft4 && head.segs.size() == 1 && head.segs[0].fmt != F_N4L && tiled && (hp.vocab % m8t == 0))
+        if (draft4 && head.segs.size() == 1 && head.segs[0].fmt != F_N4L && head.segs[0].fmt != F_Q4KT && tiled && (hp.vocab % m8t == 0))
             dHead = load_mat({&g.get("output.weight")}, D, nullptr, 0, /*force4=*/true);
         else
             dHead = head;
@@ -919,7 +990,7 @@ void EngineImpl::load_weights(const GGUF & g) {
     if (!fastPrefill && !opt.precise && !getenv("MG_DUMP")) {
         auto allTiledMat = [](const Mat & M) {
             if (M.segs.empty()) return false;
-            for (const Seg & sg : M.segs) if (sg.fmt != F_N4L && sg.fmt != F_Q8T) return false;
+            for (const Seg & sg : M.segs) if (sg.fmt != F_N4L && sg.fmt != F_Q4KT && sg.fmt != F_Q8T) return false;
             return true;
         };
         bool ok = true;
@@ -1044,6 +1115,7 @@ void EngineImpl::alloc_state() {
         if (hasDraft) bFeatQ = new_buf(N * FD, true);
     }
     bQG = new_buf((N + std::max(AQ, 64)) * DQ * 2, true);
+    if (kv8) bQGS = new_buf((N + std::max(AQ, 64)) * hp.NH * 2, true);
     bRope = new_buf(N * hp.DH * 4, true);
     if (hasDraft && dp.ropeBase != hp.ropeBase) bRope2 = new_buf(N * hp.DH * 4, true);
     if (hasDraft) bFeat = new_buf(N * FD * 2, true);
@@ -1423,7 +1495,7 @@ void EngineImpl::inject_kv(int N, int pos0, B P, uint32_t ldp, id<MTLBuffer> rop
         const LayerW & L = dlayers[l];
         APrepArgs a{(uint32_t) N, (uint32_t) pos0, ldp, (uint32_t) hp.NH, 0, (uint32_t) l * 2 * dDKV, (uint32_t) l * 2 * dDKV + dDKV,
                     (uint32_t) dp.NKV, 1, 1.0f, dp.eps, 0};
-        if (kv8) groups("k_attn_prep8", a, {P, B(nil), B(L.small, L.oKN * 4), B(rope), B(nil), dk_k(l), dk_v(l), dk_ks(l), dk_vs(l)}, 2 * dp.NKV, N, 32);
+        if (kv8) groups("k_attn_prep8", a, {P, B(nil), B(L.small, L.oKN * 4), B(rope), B(nil), dk_k(l), dk_v(l), dk_ks(l), dk_vs(l), B(nil)}, 2 * dp.NKV, N, 32);
         else groups("k_attn_prep", a, {P, B(nil), B(L.small, L.oKN * 4), B(rope), B(nil), dk_k(l), dk_v(l)}, 2 * dp.NKV, N, 32);
     }
 }
@@ -1441,7 +1513,7 @@ void EngineImpl::forward_batch(const int32_t * toks, int N, int pos0, bool wantL
     prof("embed");
     dump("embd_norm", bCur, N, D, D, false);
 
-    const uint32_t pQt = 64u / (hp.NH / hp.NKV);
+    const uint32_t pQt = (kv8 ? 32u : 64u) / (hp.NH / hp.NKV);
     const size_t pAttnGx = (N + pQt - 1) / pQt;
 
     if ((fastPrefill || onTheFlyI8) && !dumpF) {
@@ -1457,11 +1529,11 @@ void EngineImpl::forward_batch(const int32_t * toks, int N, int pos0, bool wantL
             if (onTheFlyI8) { if (!profOn) par(); xhad(L.IN, D, scratchP); prof("xhad"); }
             gemm_i8(onTheFlyI8 ? scratchP : L.pIN, B(bXQ), B(bXSPf), B(bP), N, AIN);
             prof("gemm in");
-            APrepArgs pa{(uint32_t) N, (uint32_t) pos0, AIN, 0, 0, 2 * DQ, 2 * DQ + DKV, (uint32_t) hp.NKV, L.swa ? 2u : 0u, 1.0f / sqrtf((float) hp.DH), hp.eps, 0};
-            if (kv8) groups("k_attn_prep8", pa, {B(bP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bRope), B(bQG), kv_k(il), kv_v(il), kv_ks(il), kv_vs(il)}, hp.NH + 2 * hp.NKV, N, 32);
+            APrepArgs pa{(uint32_t) N, (uint32_t) pos0, AIN, 0, 0, 2 * DQ, 2 * DQ + DKV, (uint32_t) hp.NKV, L.swa ? 2u : 0u, 1.0f / sqrtf((float) hp.DH), hp.eps, kv8 ? 1u : 0u};
+            if (kv8) groups("k_attn_prep8", pa, {B(bP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bRope), B(bQG), kv_k(il), kv_v(il), kv_ks(il), kv_vs(il), B(bQGS)}, hp.NH + 2 * hp.NKV, N, 32);
             else groups("k_attn_prep", pa, {B(bP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bRope), B(bQG), kv_k(il), kv_v(il)}, hp.NH + 2 * hp.NKV, N, 32);
             AttnArgs aa{(uint32_t) N, (uint32_t) pos0, AIN, DQ, (uint32_t) hp.NKV, L.swa ? (uint32_t) hp.win : 0u, 0, 0};
-            if (kv8) groups("k_attn_mpp8", aa, {B(bQG), kv_k(il), kv_v(il), kv_ks(il), kv_vs(il), B(bP), B(bOh)}, pAttnGx, hp.NKV, 256);
+            if (kv8) groups("k_attn_mpp8", aa, {B(bQG), B(bQGS), kv_k(il), kv_v(il), kv_ks(il), kv_vs(il), B(bP), B(bOh)}, pAttnGx, hp.NKV, 128);
             else groups("k_attn_mpp", aa, {B(bQG), kv_k(il), kv_v(il), B(bP), B(bOh)}, pAttnGx, hp.NKV, 256);
             prof("attention");
             groups("k_quant_h_q8", QuantHQ8Args{(uint32_t) N, DQ, DQ, 0}, {B(bOh), B(bXQ), B(bXSPf)}, N, 1, 256);
@@ -1516,11 +1588,11 @@ void EngineImpl::forward_batch(const int32_t * toks, int N, int pos0, bool wantL
             }
             gemm(B(bXh), B(bWf, wfIN), B(bP), N, AIN, D, D, AIN);
             prof("gemm in");
-            APrepArgs pa{(uint32_t) N, (uint32_t) pos0, AIN, 0, 0, 2 * DQ, 2 * DQ + DKV, (uint32_t) hp.NKV, L.swa ? 2u : 0u, 1.0f / sqrtf((float) hp.DH), hp.eps, 0};
-            if (kv8) groups("k_attn_prep8", pa, {B(bP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bRope), B(bQG), kv_k(il), kv_v(il), kv_ks(il), kv_vs(il)}, hp.NH + 2 * hp.NKV, N, 32);
+            APrepArgs pa{(uint32_t) N, (uint32_t) pos0, AIN, 0, 0, 2 * DQ, 2 * DQ + DKV, (uint32_t) hp.NKV, L.swa ? 2u : 0u, 1.0f / sqrtf((float) hp.DH), hp.eps, kv8 ? 1u : 0u};
+            if (kv8) groups("k_attn_prep8", pa, {B(bP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bRope), B(bQG), kv_k(il), kv_v(il), kv_ks(il), kv_vs(il), B(bQGS)}, hp.NH + 2 * hp.NKV, N, 32);
             else groups("k_attn_prep", pa, {B(bP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bRope), B(bQG), kv_k(il), kv_v(il)}, hp.NH + 2 * hp.NKV, N, 32);
             AttnArgs aa{(uint32_t) N, (uint32_t) pos0, AIN, DQ, (uint32_t) hp.NKV, L.swa ? (uint32_t) hp.win : 0u, 0, 0};
-            if (kv8) groups("k_attn_mpp8", aa, {B(bQG), kv_k(il), kv_v(il), kv_ks(il), kv_vs(il), B(bP), B(bOh)}, pAttnGx, hp.NKV, 256);
+            if (kv8) groups("k_attn_mpp8", aa, {B(bQG), B(bQGS), kv_k(il), kv_v(il), kv_ks(il), kv_vs(il), B(bP), B(bOh)}, pAttnGx, hp.NKV, 128);
             else groups("k_attn_mpp", aa, {B(bQG), kv_k(il), kv_v(il), B(bP), B(bOh)}, pAttnGx, hp.NKV, 256);
             prof("attention");
             if (dumpF) {
@@ -1589,28 +1661,34 @@ void EngineImpl::mv(int Bn, int mode, const Mat & W, B x, uint32_t ldx, B y, uin
     const B xsb = xsBuf.buf ? xsBuf : B(bXS);
     for (const Seg & sg : W.segs) {
         const B w(W.buf, sg.off);
-        if (useMm8 && mode == 0 && (sg.fmt == F_Q8T || sg.fmt == F_N4L)) {
-            const bool n4 = sg.fmt == F_N4L;
-            if (n4 && !xsReady && &sg == &W.segs[0]) {
+        if (Bn == 1 && mode == 0 && !useMm8 && sg.fmt == F_Q4KT && sg.rows % 32 == 0) {
+            const B out(y.buf, y.off + (size_t) sg.row0 * 4);
+            groups("d_mv1_q4kt", a, {w, x, out}, sg.rows / 32, 1, 128);
+            continue;
+        }
+        if (useMm8 && mode == 0 && (sg.fmt == F_Q8T || sg.fmt == F_N4L || sg.fmt == F_Q4KT)) {
+            const bool needXS = (sg.fmt == F_N4L || sg.fmt == F_Q4KT);
+            if (needXS && !xsReady && &sg == &W.segs[0]) {
                 fc(Bn);
                 threads("d_xsum", a, {x, xsb}, W.K / 32, Bn);
             }
             const bool canSplit = W.segs.size() == 1 && y.off == 0 && Bn <= BMAX && y.buf != bDGU;
             const bool split3 = canSplit && (W.K == FF || W.K == FD) && W.rows == D;
-            const bool split2 = canSplit && !split3 && W.rows <= 2048 && W.K >= D;
+            const bool split2 = canSplit && !split3 && ((W.rows <= 2048 && W.K >= D) || (skAttn && ((W.rows == D && W.K == DQ) || (W.rows == AIN && W.K == D))));
+            const char * kn = mm_kname(sg.fmt, Bn);
             if (split3) {
                 MvArgs sa{W.K, ldx, ldy, (uint32_t) Bn | (3u << 16)};
-                groups(mm_kname(n4, Bn), sa, {w, x, B(bDGU), xsb}, sg.rows / m8t, 3, Bn > 16 ? 128 : 64);
+                groups(kn, sa, {w, x, B(bDGU), xsb}, sg.rows / m8t, 3, Bn > 16 ? 128 : 64);
                 const uint32_t n4f = (uint32_t) (Bn * ldy / 4);
                 threads("d_reduce3", ActArgs{n4f, n4f, 0, 0}, {B(bDGU), y}, n4f, 1);
             } else if (split2) {
                 MvArgs sa{W.K, ldx, ldy, (uint32_t) Bn | (2u << 16)};
-                groups(mm_kname(n4, Bn), sa, {w, x, B(bDGU), xsb}, sg.rows / m8t, 2, Bn > 16 ? 128 : 64);
+                groups(kn, sa, {w, x, B(bDGU), xsb}, sg.rows / m8t, 2, Bn > 16 ? 128 : 64);
                 const uint32_t n4f = (uint32_t) (Bn * ldy / 4);
                 threads("d_reduce2", ActArgs{n4f, n4f, 0, 0}, {B(bDGU), y}, n4f, 1);
             } else {
                 const B out(y.buf, y.off + (size_t) sg.row0 * 4);
-                groups(mm_kname(n4, Bn), a, {w, x, out, xsb}, sg.rows / m8t, 1, Bn > 16 ? 128 : 64);
+                groups(kn, a, {w, x, out, xsb}, sg.rows / m8t, 1, Bn > 16 ? 128 : 64);
             }
             continue;
         }
@@ -1676,7 +1754,7 @@ void EngineImpl::run_pass(const int32_t * toks, int Bn, int pos, const int * par
         mv(Bn, 0, L.IN, B(bDXh), LDX, B(bDP), AIN, /*xsReady=*/true);
         if (profFine) prof("d mv in");
         APrepArgs pa{(uint32_t) Bn, (uint32_t) pos, AIN, 0, 0, 2 * DQ, 2 * DQ + DKV, (uint32_t) hp.NKV, L.swa ? 2u : 0u, 1.0f / sqrtf((float) hp.DH), hp.eps, 0};
-        if (kv8) groups("k_attn_prep8", pa, {B(bDP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bDRope), B(bDQG), kv_k(il), kv_v(il), kv_ks(il), kv_vs(il)}, hp.NH + 2 * hp.NKV, Bn, 32);
+        if (kv8) groups("k_attn_prep8", pa, {B(bDP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bDRope), B(bDQG), kv_k(il), kv_v(il), kv_ks(il), kv_vs(il), B(nil)}, hp.NH + 2 * hp.NKV, Bn, 32);
         else groups("k_attn_prep", pa, {B(bDP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bDRope), B(bDQG), kv_k(il), kv_v(il)}, hp.NH + 2 * hp.NKV, Bn, 32);
         const bool outXs = dec_attention(hp.NKV, kv_k(il), kv_v(il), kv_ks(il), kv_vs(il), Bn, pos, B(bDP), AIN, true, DQ, L.swa ? hp.win : 0, true, B(bDXh), LDX, tree);
         if (profFine) prof("d attention");
@@ -1696,7 +1774,7 @@ void EngineImpl::run_pass(const int32_t * toks, int Bn, int pos, const int * par
     resnorm(Bn, B(bDCur), 1, B(bDA), B(layers.back().small, layers.back().oPF * 4), B(bOutNorm), hp.eps, B(bDXh), LDX, B(nil), B(nil), 0, /*emitXS=*/true);
     if (hasDraft && !profOn) {
         // Overlap drafter feature fusion (bDFeat -> bXS2 -> bDA) with head (bDXh, bXS -> bLogits) + k_softcap.
-        const bool dfcN4 = useMm8 && !dFC.segs.empty() && dFC.segs[0].fmt == F_N4L;
+        const bool dfcN4 = useMm8 && !dFC.segs.empty() && (dFC.segs[0].fmt == F_N4L || dFC.segs[0].fmt == F_Q4KT);
         if (dfcN4) {
             par();
             fc(Bn);
@@ -1791,7 +1869,7 @@ int EngineImpl::draft_block(int32_t anchor, int pos, int nb, int32_t * out, floa
         conv(0, B(bBXf), L, L.oCA, B(bDXh), B(nil));
         mv(nb, 0, L.IN, B(bDXh), LDX, B(bDP), dAIN, /*xsReady=*/true);
         APrepArgs pa{(uint32_t) nb, (uint32_t) pos, dAIN, 0, 0, DQ, DQ + dDKV, (uint32_t) dp.NKV, 1, 1.0f / sqrtf((float) hp.DH), dp.eps, 0};
-        if (kv8) groups("k_attn_prep8", pa, {B(bDP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bDRope), B(bDQG), dk_k(il), dk_v(il), dk_ks(il), dk_vs(il)}, hp.NH + 2 * dp.NKV, nb, 32);
+        if (kv8) groups("k_attn_prep8", pa, {B(bDP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bDRope), B(bDQG), dk_k(il), dk_v(il), dk_ks(il), dk_vs(il), B(nil)}, hp.NH + 2 * dp.NKV, nb, 32);
         else groups("k_attn_prep", pa, {B(bDP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bDRope), B(bDQG), dk_k(il), dk_v(il)}, hp.NH + 2 * dp.NKV, nb, 32);
         const bool outXs = dec_attention(dp.NKV, dk_k(il), dk_v(il), dk_ks(il), dk_vs(il), nb, pos, B(bDP), dAIN, false, 0, dp.win, false, B(bDXh), LDX);
         mv(nb, 0, L.OUT, B(bDXh), LDX, B(bDA), D, /*xsReady=*/outXs);
@@ -1865,11 +1943,14 @@ int EngineImpl::draft_block(int32_t anchor, int pos, int nb, int32_t * out, floa
         const uint8_t * prevData = selPrevBuf.empty() ? selPrev->data : selPrevBuf.data();
         const uint8_t * nextData = selNextBuf.empty() ? selNext->data : selNextBuf.data();
         const bool fastQ8 = selPrev->type == GG_Q8_0 && selNext->type == GG_Q8_0 && (R % 32 == 0);
-        std::vector<float> pv(R), sv(fastQ8 ? 0 : R), sc(K);
+        const bool fastBF16 = selPrev->type == GG_BF16 && selNext->type == GG_BF16 && (R % 8 == 0);
+        std::vector<float> pv(R), sv((fastQ8 || fastBF16) ? 0 : R), sc(K);
         int32_t pred = anchor;
         for (int i = 0; i < nm; ++i) {
             if (fastQ8) {
                 sel_decode_mul_q8(prevData, (size_t) pred, R, gate + (size_t) i * R, pv.data());
+            } else if (fastBF16) {
+                sel_decode_mul_bf16(prevData, (size_t) pred, R, gate + (size_t) i * R, pv.data());
             } else {
                 dequant_range(selPrev->type, prevData, (size_t) pred * R, (size_t) (pred + 1) * R, pv.data(), selPrev->scale);
                 vDSP_vmul(pv.data(), 1, gate + (size_t) i * R, 1, pv.data(), 1, R);
@@ -1879,6 +1960,7 @@ int EngineImpl::draft_block(int32_t anchor, int pos, int nb, int32_t * out, floa
                 const int32_t c = latCand[(size_t) i * K + k];
                 float dot = 0;
                 if (fastQ8) dot = sel_dot_q8(nextData, (size_t) c, R, pv.data());
+                else if (fastBF16) dot = sel_dot_bf16(nextData, (size_t) c, R, pv.data());
                 else {
                     dequant_range(selNext->type, nextData, (size_t) c * R, (size_t) (c + 1) * R, sv.data(), selNext->scale);
                     vDSP_dotpr(sv.data(), 1, pv.data(), 1, &dot, R);
@@ -1904,15 +1986,18 @@ void EngineImpl::build_tree(int32_t anchor, int budget, std::vector<TNode> & nod
     const uint8_t * prevData = selPrevBuf.empty() ? selPrev->data : selPrevBuf.data();
     const uint8_t * nextData = selNextBuf.empty() ? selNext->data : selNextBuf.data();
     const bool fastQ8 = selPrev->type == GG_Q8_0 && selNext->type == GG_Q8_0 && (R % 32 == 0);
+    const bool fastBF16 = selPrev->type == GG_BF16 && selNext->type == GG_BF16 && (R % 8 == 0);
     struct Kids { int32_t tok[16]; float p[16]; };
     std::vector<Kids> kids;
-    std::vector<float> pv(R), sv(fastQ8 ? 0 : R);
+    std::vector<float> pv(R), sv((fastQ8 || fastBF16) ? 0 : R);
     auto expand = [&](int node) {
         const TNode nd = nodes[node];
         Kids k{};
         const int i = nd.depth + off;      // row of the lattice the children come from
         if (fastQ8) {
             sel_decode_mul_q8(prevData, (size_t) nd.tok, R, latGate.data() + (size_t) i * R, pv.data());
+        } else if (fastBF16) {
+            sel_decode_mul_bf16(prevData, (size_t) nd.tok, R, latGate.data() + (size_t) i * R, pv.data());
         } else {
             dequant_range(selPrev->type, prevData, (size_t) nd.tok * R, (size_t) (nd.tok + 1) * R, pv.data(), selPrev->scale);
             vDSP_vmul(pv.data(), 1, latGate.data() + (size_t) i * R, 1, pv.data(), 1, R);
@@ -1922,6 +2007,7 @@ void EngineImpl::build_tree(int32_t anchor, int budget, std::vector<TNode> & nod
             const int32_t t = latCand[(size_t) i * K + c];
             float dot = 0;
             if (fastQ8) dot = sel_dot_q8(nextData, (size_t) t, R, pv.data());
+            else if (fastBF16) dot = sel_dot_bf16(nextData, (size_t) t, R, pv.data());
             else {
                 dequant_range(selNext->type, nextData, (size_t) t * R, (size_t) (t + 1) * R, sv.data(), selNext->scale);
                 vDSP_dotpr(sv.data(), 1, pv.data(), 1, &dot, R);
@@ -2272,6 +2358,7 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
     if (getenv("MG_DRAFT_Q8")) draft4 = atoi(getenv("MG_DRAFT_Q8")) == 0;
     if (getenv("MG_LOOKUP")) lookupOn = atoi(getenv("MG_LOOKUP")) != 0;
     if (getenv("MG_SERIAL")) useSerial = atoi(getenv("MG_SERIAL")) != 0;
+    if (getenv("MG_SK_ATTN")) skAttn = atoi(getenv("MG_SK_ATTN")) != 0;
     kv8 = opt.kv8 || (getenv("MG_KV8") && atoi(getenv("MG_KV8")) != 0);
     if (getenv("MG_DUMP")) kv8 = false;   // the dump reads the caches as FP16
     if (getenv("MG_SESSIONS")) opt.kv_sessions = atoi(getenv("MG_SESSIONS"));
@@ -2306,7 +2393,7 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
         for (size_t i = 0; i < warm.size(); ++i) warm[i] = (int32_t) (1000 + (37 * i) % 30000);
         const bool p = profOn;
         profOn = false;
-        const size_t tiledBytes = fmtBytes[F_Q8T] + fmtBytes[F_N4L];
+        const size_t tiledBytes = fmtBytes[F_Q8T] + fmtBytes[F_N4L] + fmtBytes[F_Q4KT];
         size_t totalBytes = 0;
         for (int f = 0; f < F_COUNT; ++f) totalBytes += fmtBytes[f];
         const bool anyQ8 = tiledBytes > 0;
@@ -2335,12 +2422,14 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
         }
         if (onTheFlyI8) {
             if (fmtBytes[F_N4L]) specs.push_back({"k_xhad_n4l", -1, 0, 0});
+            if (fmtBytes[F_Q4KT]) specs.push_back({"k_xhad_q4kt", -1, 0, 0});
             if (fmtBytes[F_Q8T]) specs.push_back({"k_xhad_q8t", -1, 0, 0});
         }
         if (hasDraft) {
             specs.push_back({"k_topk16", -1, 0, 0});
             specs.push_back({"k_conv", -1, 0, 0});
         }
+        if (fmtBytes[F_Q4KT]) specs.push_back({"d_mv1_q4kt", -1, 0, 0});
         if (tryMm8) {
             if (fmtBytes[F_Q8T]) {
                 specs.push_back({"d_mm8_8", -1, 0, 0});
@@ -2354,11 +2443,17 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
                 specs.push_back({"d_mm4_24", -1, 0, 0});
                 specs.push_back({"d_mm4_32", -1, 0, 0});
             }
+            if (fmtBytes[F_Q4KT]) {
+                specs.push_back({"d_mm4k_8", -1, 0, 0});
+                specs.push_back({"d_mm4k_16", -1, 0, 0});
+                specs.push_back({"d_mm4k_24", -1, 0, 0});
+                specs.push_back({"d_mm4k_32", -1, 0, 0});
+            }
         }
         for (int n = 1; n <= BMAX; ++n) {
             specs.push_back({kv8 ? "d_attn_chunk8" : "d_attn_chunk", n, 0, 0});
             specs.push_back({"d_attn_merge", n, 0, 0});
-            if (tryMm8 && fmtBytes[F_N4L]) specs.push_back({"d_xsum", n, 0, 0});
+            if (tryMm8 && (fmtBytes[F_N4L] || fmtBytes[F_Q4KT])) specs.push_back({"d_xsum", n, 0, 0});
             if (!tryMm8 || !allTiled || n <= 2) {
                 for (int f = 0; f < F_COUNT; ++f)
                     if (fmtBytes[f]) specs.push_back({"d_mv", n, 0, f});
