@@ -2016,7 +2016,8 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
         const int left = total - done;
         // With persistent Hadamard INT8 weights, prefill has zero weight-expansion overhead so 33+ token
         // turns run faster through forward_batch; <= BMAX tokens run in one single decode pass.
-        const bool viaDecode = (fastPrefill && !dumpF)
+        // (MG_DUMP records batches only, so it takes every prompt through forward_batch.)
+        const bool viaDecode = dumpF ? false : fastPrefill
             ? (left <= BMAX)
             : (left <= (onTheFlyI8 ? BMAX : 2 * BMAX) || (passCost[BMAX] > 0 && (float) ((left + BMAX - 1) / BMAX) * passCost[BMAX] < (onTheFlyI8 ? 160.0f : 300.0f)));
         const int n = viaDecode ? std::min(BMAX, left) : std::min(NB_, left);
@@ -2272,6 +2273,7 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
     if (getenv("MG_LOOKUP")) lookupOn = atoi(getenv("MG_LOOKUP")) != 0;
     if (getenv("MG_SERIAL")) useSerial = atoi(getenv("MG_SERIAL")) != 0;
     kv8 = opt.kv8 || (getenv("MG_KV8") && atoi(getenv("MG_KV8")) != 0);
+    if (getenv("MG_DUMP")) kv8 = false;   // the dump reads the caches as FP16
     if (getenv("MG_SESSIONS")) opt.kv_sessions = atoi(getenv("MG_SESSIONS"));
     const uint64_t physMem = [NSProcessInfo processInfo].physicalMemory;
     if (getenv("MG_LOW_MEM")) opt.low_mem = true;
@@ -2327,9 +2329,6 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
             specs.push_back({"k_gemm_i8_h", -1, 0, 0});
             specs.push_back({"k_gemm_i8_h64", -1, 0, 0});
             specs.push_back({"k_gemm_i8_h32", -1, 0, 0});
-            specs.push_back({"k_gemm_i8_m", -1, 0, 0});
-            specs.push_back({"k_gemm_i8_m64", -1, 0, 0});
-            specs.push_back({"k_gemm_i8_m32", -1, 0, 0});
             specs.push_back({"k_resnorm_q8", -1, 0, 0});
             specs.push_back({"k_quant_h_q8", -1, 0, 0});
             specs.push_back({"k_act_q8", -1, 0, 0});

@@ -20,7 +20,7 @@ struct EngineOptions {
                                // (a ~20 us workload every 100 ms; 0 = off)
     bool low_mem = false;      // skip persistent INT8 prefill weights (~25 GB saved; on-the-fly INT8 prefill)
     bool precise = false;      // process prompts at full precision (FP16) instead of with INT8 weights; no INT8 copies are kept
-    bool kv8 = false;          // store attention KV caches in INT8 (~2x less KV memory and long-context bandwidth)
+    bool kv8 = false;          // store attention KV caches in INT8: half the memory per token of context, slightly less accurate
     int kv_sessions = 3;       // stashed KV sessions kept in RAM for instant switch-back on side requests (0 = off)
     bool verbose = false;
 };

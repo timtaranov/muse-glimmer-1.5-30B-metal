@@ -53,7 +53,7 @@ void usage(const char * prog, const std::string & default_model) {
            "                   8-bit Hadamard prefill; default on Macs with under 80 GB)\n"
            "  --precise        process prompts at full precision (16 bits) instead of in 8 bits: also 25 GB less\n"
            "                   memory, output closer to llama.cpp's, prompts at less than half the speed\n"
-           "  --kv8            store attention KV caches in 8-bit (~2x less KV RAM and faster 32K+ decode)\n"
+           "  --kv8            8-bit attention cache: half the memory per token of context, slightly less accurate\n"
            "  --sessions N     stashed prompt-cache sessions kept in RAM for fast context switching\n"
            "                   (default 3, 0 = off)\n"
            "  --draft-model FILE\n"

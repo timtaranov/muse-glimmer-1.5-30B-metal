@@ -391,65 +391,6 @@ kernel void k_gemm_i8_h32(constant GemmI8Args & a, device int8_t * Bp, device co
     run_gemm_i8<half, 32, 4>(a, Bp, sx, Ap, sw, Cp, tg, tid, tsw, tsx);
 }
 
-// Fused multi-slice INT8 GEMM (for L.pDN nb=3 and pDFC nb=5): accumulates all slices in FP32 registers, writing C once.
-template <int TN, int NSG>
-static inline void run_gemm_i8_multi(constant GemmI8Args & a, device int8_t * Bp, device const float * sx,
-                                     device int8_t * Ap, device const float * sw, device float * Cp,
-                                     uint3 tg, ushort tid, threadgroup float * tsw, threadgroup float * tsx) {
-    const int n0 = tg.y * TN, m0 = tg.x * 128;
-    const int K = (int) a.K, ks = (int) a.ks;
-    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(TN, 128, static_cast<int>(dynamic_extent), false, true, true,
-        mpp::tensor_ops::matmul2d_descriptor::mode::multiply), execution_simdgroups<NSG>> mm;
-    auto tB0 = tensor(Bp + (ulong) n0 * K, extents<int32_t, dynamic_extent, TN>(ks), array<int, 2>({1, K}));
-    auto tA0 = tensor(Ap + (ulong) m0 * K, extents<int32_t, dynamic_extent, 128>(ks), array<int, 2>({1, K}));
-    auto cT = mm.template get_destination_cooperative_tensor<decltype(tB0), decltype(tA0), int32_t>();
-    auto cF = mm.template get_destination_cooperative_tensor<decltype(tB0), decltype(tA0), float>();
-    for (uint u = 0; u < a.nb; ++u) {
-        if (u > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 128) tsw[tid] = sw[(ulong)(m0 + tid) * a.nb + u];
-        if (tid < TN) tsx[tid] = (n0 + (int) tid < (int) a.N) ? sx[(ulong)(n0 + tid) * a.nb + u] : 0.0f;
-        const uint k0 = u * a.ks;
-        auto tB = tensor(Bp + (ulong) n0 * K + k0, extents<int32_t, dynamic_extent, TN>(ks), array<int, 2>({1, K}));
-        auto tA = tensor(Ap + (ulong) m0 * K + k0, extents<int32_t, dynamic_extent, 128>(ks), array<int, 2>({1, K}));
-        mm.run(tB, tA, cT);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (u == 0) {
-            #pragma unroll
-            for (ushort i = 0; i < cT.get_capacity(); ++i) {
-                auto idx = cT.get_multidimensional_index(i);
-                cF[i] = float(cT[i]) * (tsw[idx[0]] * tsx[idx[1]]);
-            }
-        } else {
-            #pragma unroll
-            for (ushort i = 0; i < cT.get_capacity(); ++i) {
-                auto idx = cT.get_multidimensional_index(i);
-                cF[i] += float(cT[i]) * (tsw[idx[0]] * tsx[idx[1]]);
-            }
-        }
-    }
-    auto tD = tensor(Cp + (ulong) n0 * a.ldc + m0, extents<int32_t, 128, TN>(), array<int, 2>({1, (int) a.ldc}));
-    cF.store(tD);
-}
-
-kernel void k_gemm_i8_m(constant GemmI8Args & a, device int8_t * Bp, device const float * sx,
-                        device int8_t * Ap, device const float * sw, device float * Cp,
-                        uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
-    threadgroup float tsw[128], tsx[128];
-    run_gemm_i8_multi<128, 8>(a, Bp, sx, Ap, sw, Cp, tg, tid, tsw, tsx);
-}
-kernel void k_gemm_i8_m64(constant GemmI8Args & a, device int8_t * Bp, device const float * sx,
-                          device int8_t * Ap, device const float * sw, device float * Cp,
-                          uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
-    threadgroup float tsw[128], tsx[64];
-    run_gemm_i8_multi<64, 4>(a, Bp, sx, Ap, sw, Cp, tg, tid, tsw, tsx);
-}
-kernel void k_gemm_i8_m32(constant GemmI8Args & a, device int8_t * Bp, device const float * sx,
-                          device int8_t * Ap, device const float * sw, device float * Cp,
-                          uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
-    threadgroup float tsw[128], tsx[32];
-    run_gemm_i8_multi<32, 4>(a, Bp, sx, Ap, sw, Cp, tg, tid, tsw, tsx);
-}
-
 // ------------------------------------------------------------------------------------------------
 // per-token kernels shared by prompt processing (N = batch) and generation (N <= BMAX)
 // ------------------------------------------------------------------------------------------------

@@ -51,9 +51,9 @@ What these numbers depend on:
   34K-token file ran from 54 to 102 tok/s. By file, the requests gave 57–153 tok/s on
   `UD-Q4_K_XL` and 54–113 on `Q8_0`.
 - **Why it varies:** a generation pass reads every weight once whatever it computes, and checks
-  up to 31 candidate tokens for that price. A pass of up to 16 tokens takes 39–43 ms with
-  Q4_K_XL and 57–61 ms with Q8_0; one of 17–32 tokens 50–59 and 68–77 ms. The drafter runs in
-  7–8 ms and proposes 16 candidates for each of the next 15 positions; the pass checks the tree
+  up to 31 candidate tokens for that price. A pass of up to 16 tokens takes 38–39 ms with
+  Q4_K_XL and 55–56 ms with Q8_0; one of 17–32 tokens 48–50 and 62–66 ms (longer contexts and a warm
+  machine add to that). The drafter runs in 6–7 ms and proposes 16 candidates for each of the next 15 positions; the pass checks the tree
   of them that is expected to yield the most tokens per second. Predictable text (edits,
   boilerplate, step-by-step arithmetic) gets about 6–8 tokens per pass, prose about 3.
 - **Copying:** when the model reproduces a stretch of its context word for word, the candidates
@@ -245,12 +245,12 @@ Generation passes after a 2K-token prompt, on a cool machine (after minutes of l
 
 | Pass over | Q8_0 | Q8_0 before tiling: plain kernel / integer matmul | Q4_K_XL | Q4_K_XL, plain kernel |
 |---|---|---|---|---|
-| 1 token | 57 ms | 55 ms / – | 39 ms | 44 ms |
-| 8 tokens | 57 ms | 93 ms / 83 ms | 39 ms | 72 ms |
-| 16 tokens | 61 ms | 192 ms / 84 ms | 41 ms | 166 ms |
-| 17 tokens | 68 ms | – | 50 ms | – |
-| 24 tokens | 72 ms | – | 53 ms | – |
-| 32 tokens | 74 ms | – | 55 ms | – |
+| 1 token | 55 ms | 55 ms / – | 38 ms | 44 ms |
+| 8 tokens | 55 ms | 93 ms / 83 ms | 38 ms | 72 ms |
+| 16 tokens | 56 ms | 192 ms / 84 ms | 39 ms | 166 ms |
+| 17 tokens | 62 ms | – | 48 ms | – |
+| 24 tokens | 63 ms | – | 48 ms | – |
+| 32 tokens | 66 ms | – | 50 ms | – |
 
 - **A generation pass reads every weight once.** 28 GB in 55–58 ms is about 500 GB/s, the memory
   bandwidth of the GPU. Nothing makes a single-token pass of this file faster; llama.cpp takes
@@ -264,7 +264,7 @@ Generation passes after a 2K-token prompt, on a cool machine (after minutes of l
 - **The layout of the weights in memory decided whether that paid off.** With rows stored one
   after the other, each call read 32 bytes from each of 64 rows 7 KB apart, and a pass took 84 ms
   however many tokens it held. Stored tiled (`F_Q8T`: for each 64 rows, unit by unit, 64 scales
-  then 64 × 32 codes), a call reads one contiguous 2 KB block and a pass takes 58–60 ms for 1 to
+  then 64 × 32 codes), a call reads one contiguous 2 KB block and a pass takes 55–56 ms for 1 to
   16 tokens. The plain kernel is slower on tiled weights (71 ms for one token) and is no longer
   used for them.
 - **4-bit weights go through the same primitive** as 4-bit unsigned tensors (`uint4b_format`),
@@ -273,7 +273,7 @@ Generation passes after a 2K-token prompt, on a cool machine (after minutes of l
   and `b` times the sum of the unit's activations, fused directly into `d_resnorm` and
   `d_swiglu_xs`. Merging `[ffn_gate | ffn_up]` into one matrix (`LayerW::GU`) and splitting
   `ffn_down` (`6,656` rows = 104 tiles) 3 ways across K (`d_reduce3`, 312 threadgroups across M5
-  Max's 40 GPU cores) brings a 16-token pass down to 41 ms on `Q4_K_XL` (45 ms in v0.1.0).
+  Max's 40 GPU cores) brings a 16-token pass down to 39 ms on `Q4_K_XL` (45 ms in v0.1.0).
 - **Bucketed passes up to 32 tokens (`BMAX = 32`).** Separate static-extent kernels are compiled
   for buckets of 8, 16 (2 SIMD groups), 24 and 32 rows (4 SIMD groups) with `relaxed_precision`.
   Passing the true step-function bucket cost (`passCost[1..32]`) to the tree selector avoids
@@ -286,7 +286,7 @@ Generation passes after a 2K-token prompt, on a cool machine (after minutes of l
 - **Fast 4-bit drafter + hybrid context 4-gram speculation.** Holding the drafter's linear layers
   and output head in 4-bit tiled `F_N4L`, finding top-16 candidates on the GPU (`k_topk16`,
   4-split across 60 threadgroups), and scoring the `Q8_0` selector with ARM NEON cuts a draft
-  from 9–10 ms to 7–8 ms. 400 greedy tokens came out the same with the 4-bit drafter as with the
+  from 9–10 ms to 6–7 ms. 400 greedy tokens came out the same with the 4-bit drafter as with the
   8-bit one (`MG_DRAFT_Q8=1`), in 54 passes against 52. A 64K-bucket 2-way 4-gram index over the
   active context extends high-confidence depth-15 DFlash leaves out to depth 31, grafts ≥ 8-token
   suffix matches, and skips the draft altogether on verbatim multi-line code copies: 300 tokens
@@ -312,7 +312,7 @@ with confidence above 0.9 were right 98% of the time, 0.8–0.9: 79%, 0.5–0.8:
 Things measured and dropped or fixed on the way:
 
 - A norm kernel that walked a row with one SIMD group took 150 µs, 16 ms per pass over 104
-  calls. Generation uses a 1,024-thread version (`d_resnorm`).
+  calls. Generation uses a 256-thread version (`d_resnorm`).
 - Rescaling the running sum between units, to use the primitive's accumulate mode, was slower
   (96 ms) than scaling each unit's product into registers.
 - Larger tiles for `d_mm8` (128 or 256 rows) were no faster than 64; 2 SIMD groups per tile beat
@@ -379,7 +379,9 @@ loaded.
 
 Debugging aids, all environment variables: `MG_PROF=1` (stage times, `2` for per-kernel in
 passes), `MG_STATS=1` (every draft's confidence and fate), `MG_DUMP=FILE` (activations of prompt
-batches for `build/cmp_dump`; full-precision prompts only), `MG_LOW_MEM=1` (same as `--low-mem`),
+batches for `build/cmp_dump`; full-precision prompts only), `MG_LOW_MEM=1` (same as `--low-mem`), `MG_KV8=1` (same as `--kv8`;
+ignored with `MG_DUMP`), `MG_SESSIONS=N` (same as `--sessions N`), `MG_SERIAL=1` (no overlapping kernels),
+`MG_FORCE_Q8=1` (hold every quantized weight in 8 bits),
 `MG_LOOKUP=0` (no context lookup), `MG_DRAFT_Q8=1` (keep the drafter in 8 bits), `MG_MM8=0/1` (never / always use the integer matmul), `MG_TILED=0` (store 8-bit rows untiled),
 `MG_DRAFT_BIAS=x` (scale the drafter's probabilities), `MG_TREE=0` (verify the best chain only),
 `MG_TREE_DRY=1` (report how many tokens a chain and trees of 15, 31 and 63 nodes would have had
