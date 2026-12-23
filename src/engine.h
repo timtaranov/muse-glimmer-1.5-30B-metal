@@ -18,7 +18,10 @@ struct EngineOptions {
     int keep_wired_s = 1800;   // keep GPU memory wired this long after the last request (0 = never unwire)
     int keep_warm_s = 600;     // keep the GPU out of its idle power state this long after the last request
                                // (a ~20 us workload every 100 ms; 0 = off)
-    bool low_mem = false;      // skip persistent INT8 prefill weights (~25 GB saved; slower prompt processing)
+    bool low_mem = false;      // skip persistent INT8 prefill weights (~25 GB saved; on-the-fly INT8 prefill)
+    bool precise = false;      // process prompts at full precision (FP16) instead of with INT8 weights; no INT8 copies are kept
+    bool kv8 = false;          // store attention KV caches in INT8 (~2x less KV memory and long-context bandwidth)
+    int kv_sessions = 3;       // stashed KV sessions kept in RAM for instant switch-back on side requests (0 = off)
     bool verbose = false;
 };
 

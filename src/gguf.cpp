@@ -149,6 +149,15 @@ GGUF::GGUF(const std::string & path) : path_(path) {
         t.nbytes = type_row_bytes(t.type, t.nelements());
         if (t.data + t.nbytes > base_ + size_) throw std::runtime_error("gguf: tensor data out of range: " + t.name);
     }
+    // NVFP4 tensors carry a per-tensor second-level F32 scale in a sibling `<prefix>.scale` tensor.
+    for (auto & t : tensors_) {
+        if (t.type != GG_NVFP4) continue;
+        const size_t n = t.name.size();
+        if (n > 7 && t.name.compare(n - 7, 7, ".weight") == 0) {
+            const GGTensor * st = find(t.name.substr(0, n - 7) + ".scale");
+            if (st && st->type == GG_F32 && st->nelements() == 1) memcpy(&t.scale, st->data, 4);
+        }
+    }
 }
 
 GGUF::~GGUF() {

@@ -49,9 +49,13 @@ void usage(const char * prog, const std::string & default_model) {
            "  --batch N        prompt-processing batch size (default: engine default)\n"
            "  --draft N        candidate tokens verified per generation pass, 0-31, 0 = off\n"
            "                   (default 31; drafts are verified, so the output is the same for any N)\n"
-           "  --low-mem        process prompts at full precision instead of with 8-bit copies of the weights\n"
-           "                   (25 GB less memory, output closer to llama.cpp's, prompts about 2.5x slower;\n"
-           "                   the 8-bit copies are only made on Macs with 80 GB or more)\n"
+           "  --low-mem        skip persistent 8-bit prefill weight copies (25 GB less memory; on-the-fly\n"
+           "                   8-bit Hadamard prefill; default on Macs with under 80 GB)\n"
+           "  --precise        process prompts at full precision (16 bits) instead of in 8 bits: also 25 GB less\n"
+           "                   memory, output closer to llama.cpp's, prompts at less than half the speed\n"
+           "  --kv8            store attention KV caches in 8-bit (~2x less KV RAM and faster 32K+ decode)\n"
+           "  --sessions N     stashed prompt-cache sessions kept in RAM for fast context switching\n"
+           "                   (default 3, 0 = off)\n"
            "  --draft-model FILE\n"
            "                   GGUF of the model's DFlash drafter (e.g. Muse-Glimmer-1.5-30B-dflash-Q8_0.gguf).\n"
            "                   Without it: $MUSE_DRAFT\n"
@@ -145,6 +149,12 @@ int main(int argc, char ** argv) {
             }
         } else if (arg == "--low-mem") {
             eopt.low_mem = true;
+        } else if (arg == "--precise") {
+            eopt.precise = true;
+        } else if (arg == "--kv8") {
+            eopt.kv8 = true;
+        } else if (arg == "--sessions") {
+            int_value(eopt.kv_sessions, 0);
         } else if (arg == "--alias") {
             sopt.alias = value();
         } else if (arg == "--api-key") {
