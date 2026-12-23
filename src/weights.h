@@ -32,7 +32,7 @@
 
 namespace mg {
 
-enum Fmt : int { F_H = 0, F_Q8 = 1, F_N4 = 2, F_N4T = 3, F_N5 = 4, F_T2 = 5, F_Q8S = 6, F_N4X = 7, F_N4D = 8, F_Q8T = 9, F_N4L = 10, F_COUNT = 11 };
+enum Fmt : int { F_H = 0, F_Q8 = 1, F_N4 = 2, F_N4T = 3, F_N5 = 4, F_T2 = 5, F_Q8S = 6, F_N4X = 7, F_N4D = 8, F_Q8T = 9, F_N4L = 10, F_Q4KT = 11, F_COUNT = 12 };
 
 inline size_t fmt_row_bytes(int fmt, size_t K) {
     switch (fmt) {
@@ -41,13 +41,14 @@ inline size_t fmt_row_bytes(int fmt, size_t K) {
         case F_N5: return K / 2 + K / 4;
         case F_T2: return K / 4 + K / 32;
         case F_Q8S: return K + K / 8;
+        case F_Q4KT: return (K / 256) * 148;
         default: return K / 2 + K / 8;
     }
 }
 
 inline const char * fmt_name(int fmt) {
     static const char * n[] = {"fp16", "8-bit", "4-bit", "4-bit (codebook)", "5-bit", "2-bit", "8-bit (16-weight scales)", "4-bit (IQ3_XXS codebook)",
-                               "4-bit (IQ2_S codebook)", "8-bit (tiled)", "4-bit (tiled)"};
+                               "4-bit (IQ2_S codebook)", "8-bit (tiled)", "4-bit (tiled)", "4-bit Q4_K (tiled)"};
     return n[fmt];
 }
 
@@ -115,14 +116,22 @@ inline bool dequant_supported(uint32_t type) {
     switch (type) {
         case GG_F32: case GG_F16: case GG_BF16: case GG_Q8_0: case GG_Q4_0: case GG_Q5_0: case GG_Q3_K: case GG_Q4_K: case GG_Q5_K:
         case GG_Q6_K: case GG_IQ4_NL: case GG_IQ4_XS: case GG_IQ3_S: case GG_Q2_0:
-        case GG_IQ2_S: case GG_IQ3_XXS: case GG_IQ2_XXS:
+        case GG_IQ2_S: case GG_IQ3_XXS: case GG_IQ2_XXS: case GG_NVFP4:
             return true;
         default: return false;
     }
 }
 
+// UE4M3 block scale of NVFP4 (halved, as the FP4 E2M1 table values below are stored doubled)
+inline float nvfp4_ue4m3(uint8_t x) {
+    if (x == 0 || x == 0x7f) return 0.0f;
+    const int e = (x >> 3) & 15, m = x & 7;
+    const float v = e == 0 ? (float) m * (1.0f / 512.0f) : (1.0f + (float) m * 0.125f) * ldexpf(1.0f, e - 7);
+    return v * 0.5f;
+}
+
 // Elements [i0, i1) of a tensor's data -> f32; both bounds must be multiples of 256.
-inline void dequant_range(uint32_t type, const uint8_t * src, size_t i0, size_t i1, float * y) {
+inline void dequant_range(uint32_t type, const uint8_t * src, size_t i0, size_t i1, float * y, float tensorScale = 1.0f) {
     switch (type) {
         case GG_F32: memcpy(y, src + i0 * 4, (i1 - i0) * 4); break;
         case GG_F16: for (size_t i = i0; i < i1; ++i) *y++ = half_at(src + i * 2); break;
@@ -340,6 +349,20 @@ inline void dequant_range(uint32_t type, const uint8_t * src, size_t i0, size_t 
                 }
             }
             break;
+        case GG_NVFP4: {   // {4 UE4M3 scales, 32 nibble bytes}: four 16-weight sub-blocks
+            static const int8_t kFP4c[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+            for (size_t b = i0 / 64; b < i1 / 64; ++b) {
+                const uint8_t * blk = src + b * 36;
+                for (int sb = 0; sb < 4; ++sb, y += 16) {
+                    const float d = nvfp4_ue4m3(blk[sb]) * tensorScale;
+                    for (int j = 0; j < 8; ++j) {
+                        y[j] = (float) kFP4c[blk[4 + sb * 8 + j] & 0x0F] * d;
+                        y[j + 8] = (float) kFP4c[blk[4 + sb * 8 + j] >> 4] * d;
+                    }
+                }
+            }
+            break;
+        }
         default: throw std::runtime_error("engine: unsupported tensor type " + std::to_string(type));
     }
 }
@@ -350,7 +373,7 @@ inline int native_fmt(uint32_t type, size_t K, bool force8) {
     if (type == GG_F32 || type == GG_F16 || type == GG_BF16) return F_H;
     if (force8) return F_Q8;
     switch (type) {
-        case GG_Q4_K: case GG_Q4_0: return F_N4;
+        case GG_Q4_K: case GG_Q4_0: case GG_NVFP4: return F_N4;
         case GG_Q5_K: return F_N5;
         case GG_IQ4_NL: case GG_IQ4_XS: return F_N4T;
         case GG_Q2_0: return K % 128 == 0 ? F_T2 : F_Q8;
@@ -418,7 +441,7 @@ inline void fwht_blocks(float * x, size_t n, size_t bs) {
 }
 
 // One row of K weights of tensor data `src` (row index r) -> the row format `fmt` at `dst`.  `tmp` holds K floats.
-inline void encode_row(uint32_t type, const uint8_t * src, size_t r, size_t K, int fmt, uint8_t * dst, float * tmp) {
+inline void encode_row(uint32_t type, const uint8_t * src, size_t r, size_t K, int fmt, uint8_t * dst, float * tmp, float tensorScale = 1.0f) {
     const size_t nb = K / 32, e0 = r * K;
     if (fmt == F_H) {
         if (type == GG_F16) { memcpy(dst, src + e0 * 2, K * 2); return; }
@@ -431,7 +454,7 @@ inline void encode_row(uint32_t type, const uint8_t * src, size_t r, size_t K, i
             }
             return;
         }
-        dequant_range(type, src, e0, e0 + K, tmp);
+        dequant_range(type, src, e0, e0 + K, tmp, tensorScale);
         encode_f32(tmp, K, F_H, dst);
         return;
     }
@@ -444,7 +467,7 @@ inline void encode_row(uint32_t type, const uint8_t * src, size_t r, size_t K, i
             }
             return;
         }
-        dequant_range(type, src, e0, e0 + K, tmp);
+        dequant_range(type, src, e0, e0 + K, tmp, tensorScale);
         encode_f32(tmp, K, F_Q8, dst);
         return;
     }
@@ -498,7 +521,7 @@ inline void encode_row(uint32_t type, const uint8_t * src, size_t r, size_t K, i
         return;
     }
     if (fmt == F_N4 && type != GG_Q4_0 && type != GG_Q4_K && type != GG_IQ3_S) {
-        dequant_range(type, src, e0, e0 + K, tmp);
+        dequant_range(type, src, e0, e0 + K, tmp, tensorScale);
         encode_f32(tmp, K, F_N4, dst);
         return;
     }

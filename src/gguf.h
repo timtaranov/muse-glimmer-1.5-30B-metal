@@ -22,6 +22,7 @@ struct GGTensor {
     uint64_t offset = 0;          // relative to the data section
     const uint8_t * data = nullptr;
     uint64_t nbytes = 0;
+    float scale = 1.0f;           // optional per-tensor global scale (e.g. NVFP4 sibling `<name>.scale`)
     uint64_t nelements() const { uint64_t n = 1; for (auto d : dims) n *= d; return n; }
 };
 
