@@ -1772,18 +1772,62 @@ kernel void d_mm4k_24(constant MvArgs & a, device const uchar * W, device const 
 kernel void d_mm4k_32(constant MvArgs & a, device const uchar * W, device const half * x, device float * y, device const float * xs,
                       uint3 tg [[threadgroup_position_in_grid]]) { run_d_mm4k<32, 4>(a, W, x, y, xs, tg); }
 
-// Dedicated bandwidth-bound Bn == 1 SIMD mat-vec for F_Q4KT: 4 SIMD groups (32 rows) per TG, 8 rows per SG,
-// 4 threads per row -> 32 lanes read 128 contiguous nibble bytes (1 cache line) per unit with zero matmul padding.
+// Dedicated bandwidth-bound Bn == 1 SIMD mat-vec kernels (4 SG = 32 rows/TG, 8 rows/SG, 4 threads/row, optional Split-K via tg.y).
+kernel void d_mv1_q8t(constant MvArgs & a, device const uchar * W, device const half * x, device float * y,
+                      uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+                      ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rowInSg = lane >> 2, qLane = lane & 3u;
+    const uint r = tg.x * 32u + uint(sg) * 8u + rowInSg;
+    const uint tile = r / M8T, ri = r % M8T;
+    const uint sk = max(1u, a.Bn >> 16), nb = a.K / 32, per = nb / sk, u0 = tg.y * per, u1 = (tg.y + 1 == sk) ? nb : (u0 + per);
+    device const uchar * base = W + (ulong) tile * (M8T * (a.K + a.K / 16));
+    float acc = 0.0f;
+    for (uint u = u0; u < u1; ++u) {
+        device const uchar * t = base + (ulong) u * Q8T_UNIT;
+        const float s = float(((device const half *) t)[ri]);
+        device const char4 * qp = (device const char4 *) (t + 2 * M8T + ri * 32) + qLane * 2;
+        device const half4 * xv = (device const half4 *) (x + u * 32 + qLane * 8);
+        acc += s * (dot(float4(qp[0]), float4(xv[0])) + dot(float4(qp[1]), float4(xv[1])));
+    }
+    acc += simd_shuffle_xor(acc, 1);
+    acc += simd_shuffle_xor(acc, 2);
+    if (qLane == 0) y[(ulong) tg.y * a.ldy + r] = acc;
+}
+
+kernel void d_mv1_n4l(constant MvArgs & a, device const uchar * W, device const half * x, device float * y,
+                      uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+                      ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rowInSg = lane >> 2, qLane = lane & 3u;
+    const uint r = tg.x * 32u + uint(sg) * 8u + rowInSg;
+    const uint tile = r / M8T, ri = r % M8T;
+    const uint sk = max(1u, a.Bn >> 16), nb = a.K / 32, per = nb / sk, u0 = tg.y * per, u1 = (tg.y + 1 == sk) ? nb : (u0 + per);
+    device const uchar * base = W + (ulong) tile * (M8T * (a.K / 2 + a.K / 8));
+    float acc = 0.0f;
+    for (uint u = u0; u < u1; ++u) {
+        device const uchar * t = base + (ulong) u * N4L_UNIT;
+        const float2 ab = float2(((device const half2 *) t)[ri]);
+        const uint by = ((device const uint *) (t + 4 * M8T + ri * 16))[qLane];
+        device const half4 * xv = (device const half4 *) (x + u * 32 + qLane * 8);
+        const float4 x0 = float4(xv[0]), x1 = float4(xv[1]);
+        const float4 w0 = float4(float(by & 15u), float((by >> 4) & 15u), float((by >> 8) & 15u), float((by >> 12) & 15u));
+        const float4 w1 = float4(float((by >> 16) & 15u), float((by >> 20) & 15u), float((by >> 24) & 15u), float(by >> 28));
+        acc += ab.x * (dot(w0, x0) + dot(w1, x1)) + ab.y * ((x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w));
+    }
+    acc += simd_shuffle_xor(acc, 1);
+    acc += simd_shuffle_xor(acc, 2);
+    if (qLane == 0) y[(ulong) tg.y * a.ldy + r] = acc;
+}
+
 kernel void d_mv1_q4kt(constant MvArgs & a, device const uchar * W, device const half * x, device float * y,
                        uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
                        ushort sg [[simdgroup_index_in_threadgroup]]) {
     const uint rowInSg = lane >> 2, qLane = lane & 3u;
     const uint r = tg.x * 32u + uint(sg) * 8u + rowInSg;
     const uint tile = r / M8T, ri = r % M8T;
-    const uint nsb = a.K / 256;
+    const uint sk = max(1u, a.Bn >> 16), nsb = a.K / 256, per = nsb / sk, sb0 = tg.y * per, sb1 = (tg.y + 1 == sk) ? nsb : (sb0 + per);
     device const uchar * base = W + (ulong) tile * ((ulong) nsb * Q4KT_SB);
     float acc = 0.0f;
-    for (uint sb = 0; sb < nsb; ++sb) {
+    for (uint sb = sb0; sb < sb1; ++sb) {
         device const uchar * sbBase = base + (ulong) sb * Q4KT_SB;
         const float2 dm = float2(((device const half2 *) sbBase)[ri]);
         #pragma unroll
@@ -1803,7 +1847,7 @@ kernel void d_mv1_q4kt(constant MvArgs & a, device const uchar * W, device const
     }
     acc += simd_shuffle_xor(acc, 1);
     acc += simd_shuffle_xor(acc, 2);
-    if (qLane == 0) y[r] = acc;
+    if (qLane == 0) y[(ulong) tg.y * a.ldy + r] = acc;
 }
 
 kernel void d_reduce2(constant ActArgs & a, device const float4 * src, device float4 * dst, uint gid [[thread_position_in_grid]]) {
