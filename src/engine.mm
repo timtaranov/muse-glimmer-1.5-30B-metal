@@ -28,6 +28,7 @@
 #include "weights.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <thread>
@@ -35,6 +36,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mach/mach.h>
+#include <mach/task_info.h>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -301,11 +304,28 @@ public:
     void drop_image(int image) override;
     bool set_prompt(const std::vector<int32_t> & tokens, const std::function<bool(int, int)> & progress) override;
     void append(int32_t token) override;
-    const float * logits() override { return (const float *) bLogits.contents + (size_t) curRow * hp.vocab; }
-    int n_ctx_used() const override { return (int) seq.size(); }
-    const std::vector<int32_t> & tokens() const override { return seq; }
+    void mark_finish(bool stop) override;
+    void expire_stash() override;
+    int max_slots() const override { return maxSlots; }
+    int acquire_slot(const std::vector<int32_t> & tokens) override;
+    void select_slot(int slot) override;
+    void settle_slot(int slot) override;
+    void release_slot(int slot, bool finished_stop) override;
+    void step_batch(const int * sids, const int32_t * tokens, int n) override;
+    const float * batch_logits(int batch_idx) override {
+        return lastStepBatched ? ((const float *) bLogits.contents + (size_t) batch_idx * hp.vocab) : logits();
+    }
+    int draft_turns() const override { return hasDraft && opt.draft > 0 ? draftTurns : 0; }
+    bool has_drafted(int32_t token) const override { return drafted_row(token) >= 0; }
+    const float * logits() override { return (const float *) bLogits.contents + (size_t) slots[activeSlot].curRow * hp.vocab; }
+    int n_ctx_used() const override { return (int) slots[activeSlot].seq.size(); }
+    const std::vector<int32_t> & tokens() const override { return slots[activeSlot].seq; }
     void reset() override;
     EngineTimings timings() const override { return tm; }
+    EngineMemoryStats memory_stats() const override;
+    int slot_ctx_used(int slot) const override {
+        return (slot >= 0 && slot < maxSlots) ? (int) slots[slot].seq.size() : 0;
+    }
 
 private:
     // ---- setup
@@ -314,7 +334,7 @@ private:
     void load_weights(const GGUF & g);
     void load_drafter();
     void alloc_state();
-    id<MTLBuffer> new_buf(size_t bytes, bool touch = false);
+    id<MTLBuffer> new_buf(size_t bytes, bool touch = false) __attribute__((ns_returns_retained));
     id<MTLComputePipelineState> pipe(const char * name, int fcB = -1, int fcMode = 0, int fcFmt = 0);
     Mat load_mat(const std::vector<const GGTensor *> & ts, uint32_t K, PMat * outP = nullptr, uint32_t pKs = 0, bool force4 = false);
     id<MTLBuffer> expand_copy(const Mat & M);
@@ -343,9 +363,11 @@ private:
     void fc(int b, int mode = 0, int fmt = 0) { fcB = b; fcMode = mode; fcFmt = fmt; }
 
     // ---- forward
-    void ensure_kv(int upto);
+    void ensure_kv_slot(int s, int upto);
+    void ensure_kv(int upto) { ensure_kv_slot(activeSlot, upto); }
     void embed_rows(const int32_t * toks, int n, float * dst, bool normalize);
     void fill_rope(id<MTLBuffer> buf, int pos0, int n, float base, const int * depth = nullptr);
+    void fill_rope_rows(id<MTLBuffer> buf, const int * positions, int n, float base);
     struct Image { int nx = 0, ny = 0; std::shared_ptr<const std::vector<float>> rows; };
     std::mutex imgMu;
     std::map<int, Image> images;
@@ -358,9 +380,12 @@ private:
     bool dec_attention(int nKV, B K, B V, B KS, B VS, int Bn, int pos0, B P, uint32_t ldp, bool hasGate, uint32_t gateOff,
                        int win, bool causal, B outH, uint32_t ldo, bool tree = false);
     void run_pass(const int32_t * toks, int Bn, int pos, const int * parent = nullptr);
-    void compact();
+    void forward_slots_batch(const int * sids, const int32_t * toks, int Bn);
+    void compact_slot(int s);
+    void compact() { compact_slot(activeSlot); }
     // drafter
-    void inject_kv(int N, int pos0, B P, uint32_t ldp, id<MTLBuffer> rope);
+    void inject_kv_slot(int s, int N, int pos0, B P, uint32_t ldp, B rope);
+    void inject_kv(int N, int pos0, B P, uint32_t ldp, id<MTLBuffer> rope) { inject_kv_slot(activeSlot, N, pos0, P, ldp, B(rope)); }
     int draft_block(int32_t anchor, int pos, int nb, int32_t * out, float * prob);
     struct TNode { int32_t tok; int parent, depth, rank; float prob; };
     void build_tree(int32_t anchor, int budget, std::vector<TNode> & nodes, int off = 0);
@@ -440,6 +465,7 @@ private:
     // weights
     bool fastPrefill = false;
     bool onTheFlyI8 = false;              // --low-mem: on-the-fly packed -> Hadamard INT8 into single scratch PMat
+    bool useFast = false;                 // --fast: 4-bit decode copies of higher-precision layer matrices & output head
     bool kv8 = false;                     // --kv8: INT8 attention KV cache
     bool skAttn = true;                   // MG_SK_ATTN=0/1: Split-K=2 on L.OUT / L.IN (default on)
     bool draft4 = true;
@@ -457,20 +483,75 @@ private:
     id<MTLBuffer> bDNorms;           // drafter: encoder norm, output norm
     std::vector<int> tapOf;          // per target layer: index among the drafter's taps, or -1
 
-    // attention caches: unified [nLayers, kvCap, width] half (or int8 + half scales when kv8) buffers
-    int kvCap = 0;
-    id<MTLBuffer> bKVK, bKVV, bKVKS, bKVVS;
-    id<MTLBuffer> bDKK, bDKV, bDKKS, bDKVS;
+    // Multi-slot GPU KV caches & per-request state (pure attention — no checkpoints needed)
+    static constexpr int NG_BUCKETS = 1 << 16;
+    struct Slot {
+        int kvCap = 0;
+        id<MTLBuffer> bKVK, bKVV, bKVKS, bKVVS;
+        id<MTLBuffer> bDKK, bDKV, bDKKS, bDKVS;
+        std::vector<int32_t> seq;
+        std::vector<std::array<int32_t, 2>> ngTab;
+        int ngIndexed = 0;
+        int lastPassAcc = 0, curPassAcc = 0;
+        int passPos = 0, passN = 0, curRow = 0;
+        int32_t passTok[BMAX] = {};
+        int passPar[BMAX] = {}, passDep[BMAX] = {};
+        std::vector<int> pathRows;
+        bool passIsTree = false;
+        float passProb[BMAX] = {};
+        bool allocated = false;
+        bool inUse = false;
+        bool finishedStop = false;
+        double lastUsed = 0;
+
+        size_t gpu_bytes() const {
+            size_t s = 0;
+            if (bKVK) s += bKVK.length;
+            if (bKVV) s += bKVV.length;
+            if (bKVKS) s += bKVKS.length;
+            if (bKVVS) s += bKVVS.length;
+            if (bDKK) s += bDKK.length;
+            if (bDKV) s += bDKV.length;
+            if (bDKKS) s += bDKKS.length;
+            if (bDKVS) s += bDKVS.length;
+            return s;
+        }
+    };
+    std::vector<Slot> slots;
+    int maxSlots = 1;
+    int activeSlot = 0;
+    bool lastStepBatched = false;
+    int draftTurns = 3;               // MG_DRAFT_TURNS: up to this many requests take turns with drafts instead of batching
+    int drafted_row(int32_t token) const {   // row of the active slot's last pass that already evaluated `token` next, or -1
+        const Slot & sl = slots[activeSlot];
+        if (sl.passN <= 0 || (int) sl.seq.size() != sl.passPos + sl.passDep[sl.curRow] + 1) return -1;
+        for (int j = sl.curRow + 1; j < sl.passN; ++j) if (sl.passPar[j] == sl.curRow && sl.passTok[j] == token) return j;
+        return -1;
+    }
+    size_t weightGpuBytes = 0;
+    void alloc_slot_buffers(int s);
+    void free_slot_buffers(int s);
+    void clear_slot_state(int s);
+    void fork_from_slot(int dstSlot, int srcSlot, int keepLen);
+
     size_t kvElemBytes() const { return kv8 ? 1u : 2u; }
-    B kv_k(int l) const { return B(bKVK, (size_t) l * kvCap * DKV * kvElemBytes()); }
-    B kv_v(int l) const { return B(bKVV, (size_t) l * kvCap * DKV * kvElemBytes()); }
-    B kv_ks(int l) const { return kv8 ? B(bKVKS, (size_t) l * kvCap * hp.NKV * 2) : B(nil); }
-    B kv_vs(int l) const { return kv8 ? B(bKVVS, (size_t) l * kvCap * hp.NKV * 2) : B(nil); }
-    B dk_k(int l) const { return B(bDKK, (size_t) l * kvCap * dDKV * kvElemBytes()); }
-    B dk_v(int l) const { return B(bDKV, (size_t) l * kvCap * dDKV * kvElemBytes()); }
-    B dk_ks(int l) const { return kv8 ? B(bDKKS, (size_t) l * kvCap * dp.NKV * 2) : B(nil); }
-    B dk_vs(int l) const { return kv8 ? B(bDKVS, (size_t) l * kvCap * dp.NKV * 2) : B(nil); }
-    std::vector<int32_t> seq;
+    B kv_k_slot(int s, int l) const { return B(slots[s].bKVK, (size_t) l * slots[s].kvCap * DKV * kvElemBytes()); }
+    B kv_v_slot(int s, int l) const { return B(slots[s].bKVV, (size_t) l * slots[s].kvCap * DKV * kvElemBytes()); }
+    B kv_ks_slot(int s, int l) const { return kv8 ? B(slots[s].bKVKS, (size_t) l * slots[s].kvCap * hp.NKV * 2) : B(nil); }
+    B kv_vs_slot(int s, int l) const { return kv8 ? B(slots[s].bKVVS, (size_t) l * slots[s].kvCap * hp.NKV * 2) : B(nil); }
+    B dk_k_slot(int s, int l) const { return B(slots[s].bDKK, (size_t) l * slots[s].kvCap * dDKV * kvElemBytes()); }
+    B dk_v_slot(int s, int l) const { return B(slots[s].bDKV, (size_t) l * slots[s].kvCap * dDKV * kvElemBytes()); }
+    B dk_ks_slot(int s, int l) const { return kv8 ? B(slots[s].bDKKS, (size_t) l * slots[s].kvCap * dp.NKV * 2) : B(nil); }
+    B dk_vs_slot(int s, int l) const { return kv8 ? B(slots[s].bDKVS, (size_t) l * slots[s].kvCap * dp.NKV * 2) : B(nil); }
+
+    B kv_k(int l) const { return kv_k_slot(activeSlot, l); }
+    B kv_v(int l) const { return kv_v_slot(activeSlot, l); }
+    B kv_ks(int l) const { return kv_ks_slot(activeSlot, l); }
+    B kv_vs(int l) const { return kv_vs_slot(activeSlot, l); }
+    B dk_k(int l) const { return dk_k_slot(activeSlot, l); }
+    B dk_v(int l) const { return dk_v_slot(activeSlot, l); }
+    B dk_ks(int l) const { return dk_ks_slot(activeSlot, l); }
+    B dk_vs(int l) const { return dk_vs_slot(activeSlot, l); }
 
     // Multi-session KV cache stash (LRU in RAM for instant switch-back on side requests)
     struct StashedSession {
@@ -479,20 +560,21 @@ private:
         std::vector<uint8_t> kvk, kvv, kvks, kvvs;
         std::vector<uint8_t> dkk, dkv, dkks, dkvs;
         uint64_t lru = 0;
+        double savedAt = 0;
+        bool finishedStop = false;
         size_t bytes() const { return kvk.size() + kvv.size() + kvks.size() + kvvs.size() + dkk.size() + dkv.size() + dkks.size() + dkvs.size(); }
     };
     std::vector<StashedSession> stash;
     uint64_t stashClock = 0;
-    void stash_current();
+    double stashTtlS = 300.0;         // MG_STASH_TTL_S: idle TTL for unfinished sessions
+    double stashStopTtlS = 120.0;     // MG_STASH_STOP_TTL_S: shorter TTL for finish=stop sessions
+    void stash_slot(int s);
+    void stash_current() { stash_slot(activeSlot); }
     void restore_session(StashedSession && s, int keepLen);
     void stash_make_room(size_t need);
     size_t stash_budget() const;
 
     // Context 4-gram index for zero-cost coding suffix lookup & DFlash tree grafting
-    static constexpr int NG_BUCKETS = 1 << 16;
-    int32_t ngTab[NG_BUCKETS][2];
-    int ngIndexed = 0;
-    int lastPassAcc = 0, curPassAcc = 0;
     bool lookupOn = true;
     static uint32_t ng_hash(int32_t a, int32_t b, int32_t c, int32_t d) {
         uint32_t h = (uint32_t) a * 2654435761u ^ (uint32_t) b * 2246822519u ^ (uint32_t) c * 3266489917u ^ (uint32_t) d * 668265263u;
@@ -501,16 +583,9 @@ private:
     void ng_advance();
     int ng_lookup(const int32_t * tail, int tailLen, int maxPos, int * outLen) const;
 
-    // speculation: the last pass evaluated passN tokens starting at position passPos
-    int passPos = 0, passN = 0, curRow = 0;
-    int32_t passTok[BMAX] = {};
-    // the rows of a pass form a tree (a chain for prompt tokens): parent row, depth; position = passPos + depth.
-    // Rows are stored in the caches at passPos + row; compact() moves the accepted path to its positions.
-    int passPar[BMAX] = {}, passDep[BMAX] = {};
-    std::vector<int> pathRows;      // accepted rows after row 0, by depth
-    bool passIsTree = false, treeOn = true;
+    // Speculation stats & cost model
+    bool treeOn = true;
     id<MTLBuffer> bTree;
-    float passProb[BMAX] = {};
     long statPasses = 0, statDrafted = 0, statAccepted = 0;
     long statDr[BMAX] = {}, statAc[BMAX] = {};
     // Cost model, measured at start-up: time of a pass over n tokens with either mat-vec kernel, and of a draft.
@@ -805,7 +880,8 @@ Mat EngineImpl::load_mat(const std::vector<const GGTensor *> & ts, uint32_t K, P
         if (!is2d(*t) || t->dims[0] != K || K % 256 || t->dims[1] % 8)
             throw std::runtime_error("engine: unexpected shape for tensor " + t->name);
         const uint32_t rows = (uint32_t) t->dims[1];
-        int fmt = force4 ? F_N4 : native_fmt(t->type, K, force8);
+        const int nat = native_fmt(t->type, K, force8);
+        int fmt = (force4 && nat != F_T2 && nat != F_N4X && nat != F_N4D) ? F_N4 : nat;
         if (fmt == F_Q8 && tiled && rows % m8t == 0) fmt = F_Q8T;
         if (fmt == F_N4 && tiled && rows % m8t == 0) fmt = (t->type == GG_Q4_K && K % 256 == 0) ? F_Q4KT : F_N4L;
         if (M.segs.empty() || M.segs.back().fmt != fmt) {
@@ -942,7 +1018,7 @@ void EngineImpl::load_weights(const GGUF & g) {
     tokEmbd = &g.get("token_embd.weight");
     if (!is2d(*tokEmbd) || tokEmbd->dims[0] != D || !dequant_supported(tokEmbd->type))
         throw std::runtime_error("engine: unsupported token embedding tensor");
-    head = load_mat({&g.get("output.weight")}, D);
+    head = load_mat({&g.get("output.weight")}, D, nullptr, 0, useFast);
     check(head, hp.vocab, "output.weight");
     if (hasDraft) {
         if (draft4 && head.segs.size() == 1 && head.segs[0].fmt != F_N4L && head.segs[0].fmt != F_Q4KT && tiled && (hp.vocab % m8t == 0))
@@ -969,13 +1045,13 @@ void EngineImpl::load_weights(const GGUF & g) {
         copy_f32(g, p + "attn_q_norm.weight", sm + L.oQN, hp.DH);
         copy_f32(g, p + "attn_k_norm.weight", sm + L.oKN, hp.DH);
         L.IN = load_mat({T("attn_q.weight"), T("attn_gate.weight"), T("attn_k.weight"), T("attn_v.weight")}, D,
-                        fastPrefill ? &L.pIN : nullptr, D);
+                        fastPrefill ? &L.pIN : nullptr, D, useFast);
         check(L.IN, AIN, p + "attn_q/attn_gate/attn_k/attn_v");
-        L.OUT = load_mat({T("attn_output.weight")}, DQ, fastPrefill ? &L.pOUT : nullptr, DQ);
+        L.OUT = load_mat({T("attn_output.weight")}, DQ, fastPrefill ? &L.pOUT : nullptr, DQ, useFast);
         check(L.OUT, D, p + "attn_output.weight");
-        L.GU = load_mat({T("ffn_gate.weight"), T("ffn_up.weight")}, D, fastPrefill ? &L.pGU : nullptr, D);
+        L.GU = load_mat({T("ffn_gate.weight"), T("ffn_up.weight")}, D, fastPrefill ? &L.pGU : nullptr, D, useFast);
         check(L.GU, 2 * FF, p + "ffn_gate/ffn_up");
-        L.DN = load_mat({T("ffn_down.weight")}, FF, fastPrefill ? &L.pDN : nullptr, D); // FF = 3 * D slices!
+        L.DN = load_mat({T("ffn_down.weight")}, FF, fastPrefill ? &L.pDN : nullptr, D, useFast); // FF = 3 * D slices!
         check(L.DN, D, p + "ffn_down.weight");
     }
 
@@ -1018,6 +1094,7 @@ void EngineImpl::load_weights(const GGUF & g) {
             if (fmtBytes[f]) fprintf(stderr, " %s %.2f GB;", fmt_name(f), (double) fmtBytes[f] / 1e9);
         if (fastPrefill) fprintf(stderr, " prefill i8-had %.2f GB;", (double) hp.nLayers * (AIN * D + D * DQ + 3 * FF * D) / 1e9);
         else if (onTheFlyI8) fprintf(stderr, " prefill i8-had on-the-fly (0.27 GB scratch);");
+        if (useFast) fprintf(stderr, " fast-4bit;");
         if (kv8) fprintf(stderr, " kv8;");
         fprintf(stderr, " drafter: %s\n", hasDraft ? dfile->path().c_str() : "none");
     }
@@ -1144,60 +1221,124 @@ void EngineImpl::alloc_state() {
         bTopIdx = new_buf((size_t) BMAX * 4 * 16 * 4, true);
         bTopVal = new_buf((size_t) BMAX * 4 * 16 * 4, true);
     }
+    slots.resize((size_t) maxSlots);
+    activeSlot = 0;
+    alloc_slot_buffers(0);
     reset();
 }
 
+void EngineImpl::alloc_slot_buffers(int s) {
+    @autoreleasepool {
+        Slot & sl = slots[s];
+        if (sl.allocated) return;
+        sl.ngTab.assign(NG_BUCKETS, {-1, -1});
+        sl.ngIndexed = 0;
+        sl.allocated = true;
+        sl.lastUsed = now_s();
+    }
+}
+
+void EngineImpl::free_slot_buffers(int s) {
+    @autoreleasepool {
+        Slot & sl = slots[s];
+        if (!sl.allocated && sl.kvCap == 0) return;
+        flush(true);
+        auto drop_reset = [&](id<MTLBuffer> __strong & b) {
+            if (b) { drop_buf(b); b = nil; }
+        };
+        drop_reset(sl.bKVK);
+        drop_reset(sl.bKVV);
+        drop_reset(sl.bKVKS);
+        drop_reset(sl.bKVVS);
+        drop_reset(sl.bDKK);
+        drop_reset(sl.bDKV);
+        drop_reset(sl.bDKKS);
+        drop_reset(sl.bDKVS);
+        sl.kvCap = 0;
+        sl.seq.clear(); sl.seq.shrink_to_fit();
+        sl.ngTab.clear(); sl.ngTab.shrink_to_fit();
+        sl.ngIndexed = 0;
+        sl.lastPassAcc = 0; sl.curPassAcc = 0;
+        sl.passPos = 0; sl.passN = 0; sl.curRow = 0;
+        sl.passIsTree = false; sl.pathRows.clear();
+        sl.inUse = false;
+        sl.finishedStop = false;
+        sl.allocated = false;
+        rset_commit();
+    }
+}
+
+void EngineImpl::clear_slot_state(int s) {
+    Slot & sl = slots[s];
+    sl.seq.clear();
+    if (sl.ngTab.size() == NG_BUCKETS) std::fill(sl.ngTab.begin(), sl.ngTab.end(), std::array<int32_t, 2>{-1, -1});
+    sl.ngIndexed = 0;
+    sl.lastPassAcc = 0; sl.curPassAcc = 0;
+    sl.passPos = 0; sl.passN = 0; sl.curRow = 0;
+    sl.passIsTree = false; sl.pathRows.clear();
+    sl.finishedStop = false;
+}
+
 void EngineImpl::reset() {
-    flush(true);
-    seq.clear();
-    stash.clear();
-    passPos = 0; passN = 0; curRow = 0;
-    passIsTree = false; pathRows.clear();
-    memset(ngTab, -1, sizeof(ngTab));
-    ngIndexed = 0;
-    lastPassAcc = 0;
-    curPassAcc = 0;
+    @autoreleasepool {
+        flush(true);
+        stash.clear();
+        for (int s = 1; s < maxSlots; ++s) free_slot_buffers(s);
+        clear_slot_state(0);
+        slots[0].inUse = false;
+        activeSlot = 0;
+        lastStepBatched = false;
+        rset_commit();
+    }
 }
 
 void EngineImpl::ng_advance() {
-    const int n = (int) seq.size();
-    if (ngIndexed > n) ngIndexed = n;
-    for (int i = std::max(3, ngIndexed); i < n; ++i) {
-        const int32_t a = seq[i - 3], b = seq[i - 2], c = seq[i - 1], d = seq[i];
+    Slot & sl = slots[activeSlot];
+    if (sl.ngTab.size() != NG_BUCKETS) sl.ngTab.assign(NG_BUCKETS, {-1, -1});
+    const int n = (int) sl.seq.size();
+    if (sl.ngIndexed > n) sl.ngIndexed = n;
+    for (int i = std::max(3, sl.ngIndexed); i < n; ++i) {
+        const int32_t a = sl.seq[i - 3], b = sl.seq[i - 2], c = sl.seq[i - 1], d = sl.seq[i];
         if ((a | b | c | d) < 0) continue;
         const uint32_t h = ng_hash(a, b, c, d);
-        if (ngTab[h][0] < 0 || i - ngTab[h][0] >= 4) ngTab[h][1] = ngTab[h][0];
-        ngTab[h][0] = i;
+        if (sl.ngTab[h][0] < 0 || i - sl.ngTab[h][0] >= 4) sl.ngTab[h][1] = sl.ngTab[h][0];
+        sl.ngTab[h][0] = i;
     }
-    ngIndexed = n;
+    sl.ngIndexed = n;
 }
 
 int EngineImpl::ng_lookup(const int32_t * tail, int tailLen, int maxPos, int * outLen) const {
     *outLen = 0;
-    if (tailLen < 4) return -1;
+    const Slot & sl = slots[activeSlot];
+    if (tailLen < 4 || sl.ngTab.size() != NG_BUCKETS) return -1;
     const int32_t a = tail[tailLen - 4], b = tail[tailLen - 3], c = tail[tailLen - 2], d = tail[tailLen - 1];
     if ((a | b | c | d) < 0) return -1;
     const uint32_t h = ng_hash(a, b, c, d);
     int bestP = -1, bestL = 0;
-    const int lim = std::min(maxPos, (int) seq.size());
+    const int lim = std::min(maxPos, (int) sl.seq.size());
     for (int slot = 0; slot < 2; ++slot) {
-        const int p = ngTab[h][slot];
+        const int p = sl.ngTab[h][slot];
         if (p < 3 || p + 1 >= lim) continue;
-        if (seq[p] != d || seq[p - 1] != c || seq[p - 2] != b || seq[p - 3] != a) continue;
-        if (seq[p + 1] < 0 || seq[p + 1] >= hp.vocab) continue;
+        if (sl.seq[p] != d || sl.seq[p - 1] != c || sl.seq[p - 2] != b || sl.seq[p - 3] != a) continue;
+        if (sl.seq[p + 1] < 0 || sl.seq[p + 1] >= hp.vocab) continue;
         int L = 4;
-        while (L < tailLen && p >= L && seq[p - L] == tail[tailLen - 1 - L]) ++L;
+        while (L < tailLen && p >= L && sl.seq[p - L] == tail[tailLen - 1 - L]) ++L;
         if (L > bestL) { bestL = L; bestP = p; }
     }
     *outLen = bestL;
     return bestP;
 }
 
-void EngineImpl::ensure_kv(int upto) {
-    if (upto <= kvCap) return;
-    int cap = std::max(kvCap, 8192);
-    while (cap < upto + 256) cap *= 2;   // slack: attention reads whole key tiles
-    // set_prompt() asks for 1024 positions beyond the prompt; nothing ever needs more than this
+void EngineImpl::ensure_kv_slot(int s, int upto) {
+    Slot & sl = slots[s];
+    if (!sl.allocated) alloc_slot_buffers(s);
+    if (upto <= sl.kvCap) return;
+    int cap = std::max(sl.kvCap, 8192);
+    while (cap < upto + 256) {
+        if (cap < 16384) cap *= 2;
+        else if (cap < 65536) cap += 8192;
+        else cap += 16384;
+    }
     cap = std::min(cap, (opt.max_ctx + 1024 + 256 + 127) & ~127);
     if (cap < upto + 256) throw std::runtime_error("engine: attention cache request beyond the context limit");
     const size_t eb = kvElemBytes();
@@ -1208,38 +1349,50 @@ void EngineImpl::ensure_kv(int upto) {
                                      std::to_string(need >> 30) + " GB, more than this GPU allows; lower --ctx");
     }
     flush(true);
-    auto grow_all = [&](id<MTLBuffer> __strong & b, int nL, size_t width, size_t elemBytes) {
+    const int oldCap = sl.kvCap;
+    auto grow_one = [&](id<MTLBuffer> __strong & b, int nL, size_t width, size_t elemBytes) {
         if (nL <= 0) return;
-        id<MTLBuffer> n = new_buf((size_t) nL * cap * width * elemBytes, true);
-        if (kvCap > 0 && b) {
-            for (int l = 0; l < nL; ++l) {
-                memcpy((char *) n.contents + (size_t) l * cap * width * elemBytes,
-                       (const char *) b.contents + (size_t) l * kvCap * width * elemBytes,
-                       (size_t) kvCap * width * elemBytes);
+        @autoreleasepool {
+            id<MTLBuffer> n = new_buf((size_t) nL * cap * width * elemBytes, true);
+            if (oldCap > 0 && b) {
+                char * dst = (char *) n.contents;
+                const char * src = (const char *) b.contents;
+                const size_t copyBytes = (size_t) oldCap * width * elemBytes;
+                const size_t newStride = (size_t) cap * width * elemBytes;
+                const size_t oldStride = (size_t) oldCap * width * elemBytes;
+                dispatch_apply((size_t) nL, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t l) {
+                    memcpy(dst + l * newStride, src + l * oldStride, copyBytes);
+                });
             }
+            drop_buf(b);
+            b = n;
+            rset_commit();
         }
-        drop_buf(b);
-        b = n;
     };
-    grow_all(bKVK, hp.nLayers, DKV, eb);
-    grow_all(bKVV, hp.nLayers, DKV, eb);
+    grow_one(sl.bKVK, hp.nLayers, DKV, eb);
+    grow_one(sl.bKVV, hp.nLayers, DKV, eb);
     if (kv8) {
-        grow_all(bKVKS, hp.nLayers, hp.NKV, 2);
-        grow_all(bKVVS, hp.nLayers, hp.NKV, 2);
+        grow_one(sl.bKVKS, hp.nLayers, hp.NKV, 2);
+        grow_one(sl.bKVVS, hp.nLayers, hp.NKV, 2);
     }
     if (hasDraft) {
-        grow_all(bDKK, dp.nLayers, dDKV, eb);
-        grow_all(bDKV, dp.nLayers, dDKV, eb);
+        grow_one(sl.bDKK, dp.nLayers, dDKV, eb);
+        grow_one(sl.bDKV, dp.nLayers, dDKV, eb);
         if (kv8) {
-            grow_all(bDKKS, dp.nLayers, dp.NKV, 2);
-            grow_all(bDKVS, dp.nLayers, dp.NKV, 2);
+            grow_one(sl.bDKKS, dp.nLayers, dp.NKV, 2);
+            grow_one(sl.bDKVS, dp.nLayers, dp.NKV, 2);
         }
     }
-    kvCap = cap;
-    partChunks = std::max(66, cap / CHUNK_KEYS + 2);   // dec_attention: at most 64 chunks of fewer than CHUNK_KEYS keys, else chunks of CHUNK_KEYS
-    drop_buf(bPart);
-    // per chunk: the rows of all KV heads of a pass (BMAX * NH), each [max, sum, 0, 0, acc (DH)]
-    bPart = new_buf((size_t) partChunks * BMAX * hp.NH * (hp.DH + 4) * 4, true);
+    sl.kvCap = cap;
+    const int needChunks = std::max(66, cap / CHUNK_KEYS + 2);
+    if (needChunks > partChunks) {
+        @autoreleasepool {
+            partChunks = needChunks;
+            drop_buf(bPart);
+            bPart = new_buf((size_t) partChunks * BMAX * hp.NH * (hp.DH + 4) * 4, true);
+            rset_commit();
+        }
+    }
 }
 
 // Memory for stashed sessions (about 73 KB per token, 38 with kv8): an eighth of the RAM, at most 16 GB, 4 with --low-mem
@@ -1248,28 +1401,37 @@ size_t EngineImpl::stash_budget() const {
     return std::min(ram / 8, (size_t) (opt.low_mem ? 4 : 16) << 30);
 }
 
-// Evict least recently used sessions until one more, of `need` bytes, fits the count and the memory budget
+// Evict sessions until one more of `need` bytes fits: evict finish=stop leaves first (oldest LRU), then unfinished (oldest LRU)
 void EngineImpl::stash_make_room(size_t need) {
     const size_t budget = stash_budget();
     size_t total = need;
     for (const auto & s : stash) total += s.bytes();
     while (!stash.empty() && ((int) stash.size() >= opt.kv_sessions || total > budget)) {
-        auto it = std::min_element(stash.begin(), stash.end(), [](const StashedSession & a, const StashedSession & b) { return a.lru < b.lru; });
+        auto it = std::min_element(stash.begin(), stash.end(), [](const StashedSession & a, const StashedSession & b) {
+            if (a.finishedStop != b.finishedStop) return a.finishedStop > b.finishedStop;
+            return a.lru < b.lru;
+        });
         total -= it->bytes();
         stash.erase(it);
     }
 }
 
-void EngineImpl::stash_current() {
-    if (opt.kv_sessions <= 0 || seq.size() < 64 || kvCap <= 0) return;
+void EngineImpl::stash_slot(int sidx) {
+    Slot & sl = slots[sidx];
+    if (opt.kv_sessions <= 0 || sl.seq.size() < 64 || sl.kvCap <= 0) return;
     flush(true);
-    compact();
+    compact_slot(sidx);
     flush(true);
-    const int len = (int) seq.size();
+    const int len = (int) sl.seq.size();
     const size_t eb = kvElemBytes();
-    // Avoid duplicating an identical sequence already in the stash
+    const double now = now_s();
     for (auto & s : stash) {
-        if (s.tokens == seq) { s.lru = ++stashClock; return; }
+        if (s.tokens == sl.seq) {
+            s.lru = ++stashClock;
+            s.savedAt = now;
+            s.finishedStop = sl.finishedStop;
+            return;
+        }
     }
     const size_t rowK = (size_t) len * DKV * eb;
     const size_t rowKS = kv8 ? (size_t) len * hp.NKV * 2 : 0;
@@ -1279,12 +1441,15 @@ void EngineImpl::stash_current() {
     if (need > stash_budget()) return;
     stash_make_room(need);
     StashedSession s;
-    s.tokens = seq;
+    s.tokens = sl.seq;
     s.len = len;
     s.lru = ++stashClock;
+    s.savedAt = now;
+    s.finishedStop = sl.finishedStop;
+    const int cap = sl.kvCap;
     auto save_buf = [&](id<MTLBuffer> src, int nL, size_t width, size_t elemBytes, std::vector<uint8_t> & dst) {
         const size_t rowBytes = (size_t) len * width * elemBytes;
-        const size_t strideBytes = (size_t) kvCap * width * elemBytes;
+        const size_t strideBytes = (size_t) cap * width * elemBytes;
         dst.resize((size_t) nL * rowBytes);
         const uint8_t * in = (const uint8_t *) src.contents;
         uint8_t * out = dst.data();
@@ -1292,64 +1457,271 @@ void EngineImpl::stash_current() {
             memcpy(out + l * rowBytes, in + l * strideBytes, rowBytes);
         });
     };
-    save_buf(bKVK, hp.nLayers, DKV, eb, s.kvk);
-    save_buf(bKVV, hp.nLayers, DKV, eb, s.kvv);
+    save_buf(sl.bKVK, hp.nLayers, DKV, eb, s.kvk);
+    save_buf(sl.bKVV, hp.nLayers, DKV, eb, s.kvv);
     if (kv8) {
-        save_buf(bKVKS, hp.nLayers, hp.NKV, 2, s.kvks);
-        save_buf(bKVVS, hp.nLayers, hp.NKV, 2, s.kvvs);
+        save_buf(sl.bKVKS, hp.nLayers, hp.NKV, 2, s.kvks);
+        save_buf(sl.bKVVS, hp.nLayers, hp.NKV, 2, s.kvvs);
     }
     if (hasDraft) {
-        save_buf(bDKK, dp.nLayers, dDKV, eb, s.dkk);
-        save_buf(bDKV, dp.nLayers, dDKV, eb, s.dkv);
+        save_buf(sl.bDKK, dp.nLayers, dDKV, eb, s.dkk);
+        save_buf(sl.bDKV, dp.nLayers, dDKV, eb, s.dkv);
         if (kv8) {
-            save_buf(bDKKS, dp.nLayers, dp.NKV, 2, s.dkks);
-            save_buf(bDKVS, dp.nLayers, dp.NKV, 2, s.dkvs);
+            save_buf(sl.bDKKS, dp.nLayers, dp.NKV, 2, s.dkks);
+            save_buf(sl.bDKVS, dp.nLayers, dp.NKV, 2, s.dkvs);
         }
     }
     if (opt.verbose) fprintf(stderr, "engine: stashed session (%d tokens, %.1f MB; %zu in stash)\n", len, (double) s.bytes() / 1e6, stash.size() + 1);
     stash.push_back(std::move(s));
 }
 
-// Load the first keepLen tokens of a session that was taken out of the stash.  If most of it is not used (a request that
-// only shares its beginning, such as the system prompt), it goes back into the stash.
+// Load the first keepLen tokens of a session that was taken out of the stash into activeSlot.
 void EngineImpl::restore_session(StashedSession && s, int keepLen) {
-    ensure_kv(keepLen + 1024);
+    ensure_kv_slot(activeSlot, keepLen + 1024);
+    Slot & sl = slots[activeSlot];
     const size_t eb = kvElemBytes();
     const int slen = s.len;
+    const int cap = sl.kvCap;
     auto load_buf = [&](const std::vector<uint8_t> & src, int nL, size_t width, size_t elemBytes, id<MTLBuffer> dst) {
         const size_t srcRow = (size_t) slen * width * elemBytes;
         const size_t copyBytes = (size_t) keepLen * width * elemBytes;
-        const size_t dstStride = (size_t) kvCap * width * elemBytes;
+        const size_t dstStride = (size_t) cap * width * elemBytes;
         const uint8_t * in = src.data();
         uint8_t * out = (uint8_t *) dst.contents;
         dispatch_apply((size_t) nL, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t l) {
             memcpy(out + l * dstStride, in + l * srcRow, copyBytes);
         });
     };
-    load_buf(s.kvk, hp.nLayers, DKV, eb, bKVK);
-    load_buf(s.kvv, hp.nLayers, DKV, eb, bKVV);
+    load_buf(s.kvk, hp.nLayers, DKV, eb, sl.bKVK);
+    load_buf(s.kvv, hp.nLayers, DKV, eb, sl.bKVV);
     if (kv8) {
-        load_buf(s.kvks, hp.nLayers, hp.NKV, 2, bKVKS);
-        load_buf(s.kvvs, hp.nLayers, hp.NKV, 2, bKVVS);
+        load_buf(s.kvks, hp.nLayers, hp.NKV, 2, sl.bKVKS);
+        load_buf(s.kvvs, hp.nLayers, hp.NKV, 2, sl.bKVVS);
     }
     if (hasDraft) {
-        load_buf(s.dkk, dp.nLayers, dDKV, eb, bDKK);
-        load_buf(s.dkv, dp.nLayers, dDKV, eb, bDKV);
+        load_buf(s.dkk, dp.nLayers, dDKV, eb, sl.bDKK);
+        load_buf(s.dkv, dp.nLayers, dDKV, eb, sl.bDKV);
         if (kv8) {
-            load_buf(s.dkks, dp.nLayers, dp.NKV, 2, bDKKS);
-            load_buf(s.dkvs, dp.nLayers, dp.NKV, 2, bDKVS);
+            load_buf(s.dkks, dp.nLayers, dp.NKV, 2, sl.bDKKS);
+            load_buf(s.dkvs, dp.nLayers, dp.NKV, 2, sl.bDKVS);
         }
     }
-    seq.assign(s.tokens.begin(), s.tokens.begin() + keepLen);
-    memset(ngTab, -1, sizeof(ngTab));
-    ngIndexed = 0;
-    passPos = 0; passN = 0; curRow = 0;
-    passIsTree = false; pathRows.clear();
+    sl.seq.assign(s.tokens.begin(), s.tokens.begin() + keepLen);
+    if (sl.ngTab.size() == NG_BUCKETS) std::fill(sl.ngTab.begin(), sl.ngTab.end(), std::array<int32_t, 2>{-1, -1});
+    sl.ngIndexed = 0;
+    sl.passPos = 0; sl.passN = 0; sl.curRow = 0;
+    sl.passIsTree = false; sl.pathRows.clear();
     if (opt.verbose) fprintf(stderr, "engine: restored stashed session (%d / %d tokens)\n", keepLen, slen);
     if (keepLen < slen / 2) {
         stash_make_room(s.bytes());
         s.lru = ++stashClock;
+        s.savedAt = now_s();
         stash.push_back(std::move(s));
+    }
+}
+
+// Read-only GPU-to-GPU prefix fork from another allocated slot (even an active/inUse slot).
+void EngineImpl::fork_from_slot(int dstSlot, int srcSlot, int keepLen) {
+    const double t0 = now_s();
+    Slot & src = slots[srcSlot];
+    flush(true);
+    if (src.passIsTree && !src.pathRows.empty()) {
+        compact_slot(srcSlot);
+        flush(true);
+    }
+    ensure_kv_slot(dstSlot, keepLen + 1024);
+    Slot & dst = slots[dstSlot];
+    const size_t eb = kvElemBytes();
+    const int srcCap = src.kvCap;
+    const int dstCap = dst.kvCap;
+    auto copy_buf = [&](id<MTLBuffer> sbuf, id<MTLBuffer> dbuf, int nL, size_t width, size_t elemBytes) {
+        const size_t copyBytes = (size_t) keepLen * width * elemBytes;
+        const size_t sStride = (size_t) srcCap * width * elemBytes;
+        const size_t dStride = (size_t) dstCap * width * elemBytes;
+        const uint8_t * in = (const uint8_t *) sbuf.contents;
+        uint8_t * out = (uint8_t *) dbuf.contents;
+        dispatch_apply((size_t) nL, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t l) {
+            memcpy(out + l * dStride, in + l * sStride, copyBytes);
+        });
+    };
+    copy_buf(src.bKVK, dst.bKVK, hp.nLayers, DKV, eb);
+    copy_buf(src.bKVV, dst.bKVV, hp.nLayers, DKV, eb);
+    if (kv8) {
+        copy_buf(src.bKVKS, dst.bKVKS, hp.nLayers, hp.NKV, 2);
+        copy_buf(src.bKVVS, dst.bKVVS, hp.nLayers, hp.NKV, 2);
+    }
+    if (hasDraft) {
+        copy_buf(src.bDKK, dst.bDKK, dp.nLayers, dDKV, eb);
+        copy_buf(src.bDKV, dst.bDKV, dp.nLayers, dDKV, eb);
+        if (kv8) {
+            copy_buf(src.bDKKS, dst.bDKKS, dp.nLayers, dp.NKV, 2);
+            copy_buf(src.bDKVS, dst.bDKVS, dp.nLayers, dp.NKV, 2);
+        }
+    }
+    dst.seq.assign(src.seq.begin(), src.seq.begin() + keepLen);
+    if (dst.ngTab.size() == NG_BUCKETS) std::fill(dst.ngTab.begin(), dst.ngTab.end(), std::array<int32_t, 2>{-1, -1});
+    dst.ngIndexed = 0;
+    dst.passPos = 0; dst.passN = 0; dst.curRow = 0;
+    dst.passIsTree = false; dst.pathRows.clear();
+    if (opt.verbose) fprintf(stderr, "engine: forked prefix (%d / %zu tokens) from GPU slot in %.1f ms\n", keepLen, src.seq.size(), (now_s() - t0) * 1e3);
+}
+
+void EngineImpl::mark_finish(bool stop) {
+    slots[activeSlot].finishedStop = stop;
+    slots[activeSlot].lastUsed = now_s();
+}
+
+void EngineImpl::expire_stash() {
+    @autoreleasepool {
+        const double now = now_s();
+        if (stashTtlS > 0.0 || stashStopTtlS > 0.0) {
+            for (auto it = stash.begin(); it != stash.end();) {
+                const double ttl = it->finishedStop ? stashStopTtlS : stashTtlS;
+                if (ttl > 0.0 && now - it->savedAt >= ttl) {
+                    if (opt.verbose) fprintf(stderr, "engine: expired stashed session (%d tokens, %.1f MB, %s)\n",
+                                             it->len, (double) it->bytes() / 1e6, it->finishedStop ? "finish=stop" : "idle");
+                    it = stash.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (int s = 0; s < maxSlots; ++s) {
+                Slot & sl = slots[s];
+                if (sl.inUse || !sl.allocated) continue;
+                const double ttl = sl.finishedStop ? stashStopTtlS : stashTtlS;
+                if (ttl > 0.0 && sl.lastUsed > 0.0 && now - sl.lastUsed >= ttl) {
+                    if (s == 0 && sl.kvCap == 0 && sl.seq.empty()) continue;
+                    const size_t freed = sl.gpu_bytes();
+                    const size_t toks = sl.seq.size();
+                    const bool wasStop = sl.finishedStop;
+                    free_slot_buffers(s);
+                    if (s == 0) alloc_slot_buffers(0);
+                    if (opt.verbose && freed > 0)
+                        fprintf(stderr, "engine: freed idle GPU slot %d (%zu tokens, %.1f MB, %s)\n",
+                                s, toks, (double) freed / 1e6, wasStop ? "finish=stop" : "idle");
+                }
+            }
+        }
+    }
+}
+
+int EngineImpl::acquire_slot(const std::vector<int32_t> & tokens) {
+    @autoreleasepool {
+        // 1. Free allocated slot with longest matching prefix >= 64
+        int best = -1;
+        size_t bestCommon = 63;
+        for (int s = 0; s < maxSlots; ++s) {
+            const Slot & sl = slots[s];
+            if (sl.inUse || !sl.allocated || sl.seq.empty()) continue;
+            size_t c = 0;
+            const size_t lim = std::min(sl.seq.size(), tokens.size());
+            while (c < lim && sl.seq[c] == tokens[c]) ++c;
+            if (c > bestCommon || (c == bestCommon && best >= 0 && !sl.finishedStop && slots[best].finishedStop)) {
+                bestCommon = c;
+                best = s;
+            }
+        }
+        // 2. Otherwise prefer an empty/unallocated free slot
+        if (best < 0) {
+            for (int s = 0; s < maxSlots; ++s) {
+                if (!slots[s].inUse && (!slots[s].allocated || slots[s].seq.empty())) { best = s; break; }
+            }
+        }
+        // 3. Otherwise evict an idle slot: finish=stop first (oldest), then oldest unfinished
+        if (best < 0) {
+            for (int s = 0; s < maxSlots; ++s) {
+                if (slots[s].inUse) continue;
+                if (best < 0) { best = s; continue; }
+                const Slot & a = slots[s], & b = slots[best];
+                if (a.finishedStop != b.finishedStop) {
+                    if (a.finishedStop) best = s;
+                } else if (a.lastUsed < b.lastUsed) {
+                    best = s;
+                }
+            }
+        }
+        if (best < 0) throw std::runtime_error("engine: no free GPU slots available");
+        if (!slots[best].allocated) alloc_slot_buffers(best);
+        slots[best].inUse = true;
+        slots[best].finishedStop = false;
+        slots[best].lastUsed = now_s();
+        activeSlot = best;
+        return best;
+    }
+}
+
+void EngineImpl::select_slot(int slot) {
+    @autoreleasepool {
+        if (slot < 0 || slot >= maxSlots) throw std::runtime_error("engine: invalid slot index");
+        if (!slots[slot].allocated) alloc_slot_buffers(slot);
+        activeSlot = slot;
+    }
+}
+
+void EngineImpl::settle_slot(int slot) {
+    @autoreleasepool {
+        if (slot < 0 || slot >= maxSlots) return;
+        Slot & sl = slots[slot];
+        flush(true);
+        if (sl.passIsTree && !sl.pathRows.empty()) {
+            compact_slot(slot);
+            flush(true);
+        }
+        sl.passN = 0;
+        sl.curRow = 0;
+        sl.lastPassAcc = 0;
+        sl.curPassAcc = 0;
+    }
+}
+
+void EngineImpl::release_slot(int slot, bool finished_stop) {
+    @autoreleasepool {
+        if (slot < 0 || slot >= maxSlots) return;
+        Slot & sl = slots[slot];
+        if (sl.passIsTree && !sl.pathRows.empty()) {
+            compact_slot(slot);
+            flush(true);
+        }
+        sl.inUse = false;
+        sl.finishedStop = finished_stop;
+        sl.lastUsed = now_s();
+    }
+}
+
+EngineMemoryStats EngineImpl::memory_stats() const {
+    @autoreleasepool {
+        EngineMemoryStats ms;
+        ms.gpu_bytes = (size_t) [dev currentAllocatedSize];
+        task_vm_info_data_t vm{};
+        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t) &vm, &count) == KERN_SUCCESS) {
+            ms.process_bytes = (size_t) vm.phys_footprint;
+        }
+        ms.total_ram_bytes = (size_t) [NSProcessInfo processInfo].physicalMemory;
+        {
+            vm_statistics64_data_t vms{};
+            mach_msg_type_number_t vcount = HOST_VM_INFO64_COUNT;
+            if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vms, &vcount) == KERN_SUCCESS) {
+                vm_size_t ps = 0;
+                host_page_size(mach_host_self(), &ps);
+                ms.avail_ram_bytes = (size_t) (vms.free_count + vms.inactive_count + vms.speculative_count) * (size_t) ps;
+            }
+        }
+        ms.model_bytes = weightGpuBytes;
+        for (int s = 0; s < maxSlots; ++s) {
+            const Slot & sl = slots[s];
+            if (sl.inUse) ++ms.active_slots;
+            if (sl.allocated) {
+                ++ms.alloc_slots;
+                ms.kv_bytes += sl.gpu_bytes();
+                ms.total_ctx_tokens += (int) sl.seq.size();
+            }
+        }
+        ms.stash_count = (int) stash.size();
+        for (const auto & st : stash) ms.stash_bytes += st.bytes();
+        const size_t accounted = ms.model_bytes + ms.kv_bytes;
+        ms.working_bytes = ms.gpu_bytes > accounted ? (ms.gpu_bytes - accounted) : 0;
+        return ms;
     }
 }
 
@@ -1464,6 +1836,23 @@ void EngineImpl::fill_rope(id<MTLBuffer> buf, int pos0, int n, float base, const
     }
 }
 
+void EngineImpl::fill_rope_rows(id<MTLBuffer> buf, const int * positions, int n, float base) {
+    float * r = (float *) buf.contents;
+    const int half = hp.DH / 2;
+    double freq[256];
+    for (int i = 0; i < half; ++i) freq[i] = pow((double) base, -(double) i / half);
+    for (int t = 0; t < n; ++t) {
+        float * row = r + (size_t) t * 2 * half;
+        const double p = (double) positions[t];
+        for (int i = 0; i < half; ++i) {
+            double s, c;
+            __sincos(p * freq[i], &s, &c);
+            row[2 * i] = (float) c;
+            row[2 * i + 1] = (float) s;
+        }
+    }
+}
+
 // rows of a matrix -> FP16 rows row0, row0 + step, .. of dst
 void EngineImpl::expand(const Mat & M, id<MTLBuffer> dst, size_t dstOff, uint32_t row0, uint32_t step) {
     for (const Seg & sg : M.segs) {
@@ -1489,14 +1878,14 @@ void EngineImpl::resnorm(int N, B cur, int addMode, B add, B w2, B w, float eps,
 }
 
 // the drafter's keys and values of N positions from P rows holding [k | v] of every drafter layer
-void EngineImpl::inject_kv(int N, int pos0, B P, uint32_t ldp, id<MTLBuffer> rope) {
+void EngineImpl::inject_kv_slot(int s, int N, int pos0, B P, uint32_t ldp, B rope) {
     for (int l = 0; l < dp.nLayers; ++l) {
         if (l > 0) par();
         const LayerW & L = dlayers[l];
         APrepArgs a{(uint32_t) N, (uint32_t) pos0, ldp, (uint32_t) hp.NH, 0, (uint32_t) l * 2 * dDKV, (uint32_t) l * 2 * dDKV + dDKV,
                     (uint32_t) dp.NKV, 1, 1.0f, dp.eps, 0};
-        if (kv8) groups("k_attn_prep8", a, {P, B(nil), B(L.small, L.oKN * 4), B(rope), B(nil), dk_k(l), dk_v(l), dk_ks(l), dk_vs(l), B(nil)}, 2 * dp.NKV, N, 32);
-        else groups("k_attn_prep", a, {P, B(nil), B(L.small, L.oKN * 4), B(rope), B(nil), dk_k(l), dk_v(l)}, 2 * dp.NKV, N, 32);
+        if (kv8) groups("k_attn_prep8", a, {P, B(nil), B(L.small, L.oKN * 4), rope, B(nil), dk_k_slot(s, l), dk_v_slot(s, l), dk_ks_slot(s, l), dk_vs_slot(s, l), B(nil)}, 2 * dp.NKV, N, 32);
+        else groups("k_attn_prep", a, {P, B(nil), B(L.small, L.oKN * 4), rope, B(nil), dk_k_slot(s, l), dk_v_slot(s, l)}, 2 * dp.NKV, N, 32);
     }
 }
 
@@ -1646,9 +2035,11 @@ void EngineImpl::forward_batch(const int32_t * toks, int N, int pos0, bool wantL
     flush(true);
 
     pos0 -= fakePos;
-    passPos = pos0 + N - 1; passN = 1; curRow = 0;
-    passDep[0] = 0; passPar[0] = -1; passIsTree = false; pathRows.clear();
-    passTok[0] = toks[N - 1];
+    Slot & sl = slots[activeSlot];
+    sl.passPos = pos0 + N - 1; sl.passN = 1; sl.curRow = 0;
+    sl.passDep[0] = 0; sl.passPar[0] = -1; sl.passIsTree = false; sl.pathRows.clear();
+    sl.passTok[0] = toks[N - 1];
+    lastStepBatched = false;
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -1661,10 +2052,24 @@ void EngineImpl::mv(int Bn, int mode, const Mat & W, B x, uint32_t ldx, B y, uin
     const B xsb = xsBuf.buf ? xsBuf : B(bXS);
     for (const Seg & sg : W.segs) {
         const B w(W.buf, sg.off);
-        if (Bn == 1 && mode == 0 && !useMm8 && sg.fmt == F_Q4KT && sg.rows % 32 == 0) {
-            const B out(y.buf, y.off + (size_t) sg.row0 * 4);
-            groups("d_mv1_q4kt", a, {w, x, out}, sg.rows / 32, 1, 128);
-            continue;
+        const bool canSplit = W.segs.size() == 1 && y.off == 0 && Bn <= BMAX && y.buf != bDGU;
+        const bool split3 = canSplit && (W.K == FF || W.K == FD) && W.rows == D;
+        const bool split2 = canSplit && !split3 && ((W.rows <= 2048 && W.K >= D) || (skAttn && ((W.rows == D && W.K == DQ) || (W.rows == AIN && W.K == D))));
+        if (Bn == 1 && mode == 0 && !useMm8 && sg.rows % 32 == 0) {
+            const char * k1 = (sg.fmt == F_Q4KT) ? "d_mv1_q4kt" : (sg.fmt == F_N4L) ? "d_mv1_n4l" : (sg.fmt == F_Q8T) ? "d_mv1_q8t" : nullptr;
+            if (k1) {
+                if (split3 || split2) {
+                    const uint32_t sk = split3 ? 3u : 2u;
+                    MvArgs sa{W.K, ldx, ldy, 1u | (sk << 16)};
+                    groups(k1, sa, {w, x, B(bDGU)}, sg.rows / 32, sk, 128);
+                    const uint32_t n4f = ldy / 4;
+                    threads(split3 ? "d_reduce3" : "d_reduce2", ActArgs{n4f, n4f, 0, 0}, {B(bDGU), y}, n4f, 1);
+                } else {
+                    const B out(y.buf, y.off + (size_t) sg.row0 * 4);
+                    groups(k1, a, {w, x, out}, sg.rows / 32, 1, 128);
+                }
+                continue;
+            }
         }
         if (useMm8 && mode == 0 && (sg.fmt == F_Q8T || sg.fmt == F_N4L || sg.fmt == F_Q4KT)) {
             const bool needXS = (sg.fmt == F_N4L || sg.fmt == F_Q4KT);
@@ -1672,9 +2077,6 @@ void EngineImpl::mv(int Bn, int mode, const Mat & W, B x, uint32_t ldx, B y, uin
                 fc(Bn);
                 threads("d_xsum", a, {x, xsb}, W.K / 32, Bn);
             }
-            const bool canSplit = W.segs.size() == 1 && y.off == 0 && Bn <= BMAX && y.buf != bDGU;
-            const bool split3 = canSplit && (W.K == FF || W.K == FD) && W.rows == D;
-            const bool split2 = canSplit && !split3 && ((W.rows <= 2048 && W.K >= D) || (skAttn && ((W.rows == D && W.K == DQ) || (W.rows == AIN && W.K == D))));
             const char * kn = mm_kname(sg.fmt, Bn);
             if (split3) {
                 MvArgs sa{W.K, ldx, ldy, (uint32_t) Bn | (3u << 16)};
@@ -1727,23 +2129,24 @@ bool EngineImpl::dec_attention(int nKV, B K, B V, B KS, B VS, int Bn, int pos0, 
 // values (and the drafter's) at its position; rows of rejected drafts are overwritten when the position is
 // evaluated again.
 void EngineImpl::run_pass(const int32_t * toks, int Bn, int pos, const int * parent) {
+    Slot & sl = slots[activeSlot];
     compact();
     ensure_kv(pos + Bn);
     profT = now_s();
     useMm8 = passMm8[Bn];
     embed_rows(toks, Bn, (float *) bDCur.contents, true);
-    passIsTree = false;
+    sl.passIsTree = false;
     uint32_t * tr = (uint32_t *) bTree.contents;
     for (int i = 0; i < Bn; ++i) {
-        passPar[i] = parent ? parent[i] : i - 1;
-        passDep[i] = i ? passDep[passPar[i]] + 1 : 0;
-        if (passDep[i] != i) passIsTree = true;
-        tr[2 * i] = (uint32_t) passDep[i];
-        tr[2 * i + 1] = (i ? tr[2 * passPar[i] + 1] : 0u) | (1u << i);
+        sl.passPar[i] = parent ? parent[i] : i - 1;
+        sl.passDep[i] = i ? sl.passDep[sl.passPar[i]] + 1 : 0;
+        if (sl.passDep[i] != i) sl.passIsTree = true;
+        tr[2 * i] = (uint32_t) sl.passDep[i];
+        tr[2 * i + 1] = (i ? tr[2 * sl.passPar[i] + 1] : 0u) | (1u << i);
     }
-    const bool tree = passIsTree;
-    fill_rope(bDRope, pos, Bn, hp.ropeBase, passDep);
-    if (hasDraft && dp.ropeBase != hp.ropeBase) fill_rope(bDRope2, pos, Bn, dp.ropeBase, passDep);
+    const bool tree = sl.passIsTree;
+    fill_rope(bDRope, pos, Bn, hp.ropeBase, sl.passDep);
+    if (hasDraft && dp.ropeBase != hp.ropeBase) fill_rope(bDRope2, pos, Bn, dp.ropeBase, sl.passDep);
 
     for (int il = 0; il < hp.nLayers; ++il) {
         const LayerW & L = layers[il];
@@ -1805,45 +2208,198 @@ void EngineImpl::run_pass(const int32_t * toks, int Bn, int pos, const int * par
         prof("drafter cache");
     }
 
-    passPos = pos; passN = Bn; curRow = 0;
-    pathRows.clear();
-    for (int i = 0; i < Bn; ++i) passTok[i] = toks[i];
+    sl.passPos = pos; sl.passN = Bn; sl.curRow = 0;
+    sl.pathRows.clear();
+    for (int i = 0; i < Bn; ++i) sl.passTok[i] = toks[i];
+    lastStepBatched = false;
+}
+
+// Batched multi-slot decode step: evaluates 1 token per slot across Bn independent GPU slots
+// (2 <= Bn <= kMaxParallel <= BMAX), reading all dense projection, FFN, head, and DFlash weights once.
+void EngineImpl::forward_slots_batch(const int * sids, const int32_t * toks, int Bn) {
+    int pos[EngineOptions::kMaxParallel];
+    for (int b = 0; b < Bn; ++b) {
+        Slot & sl = slots[sids[b]];
+        if ((int) sl.seq.size() >= opt.max_ctx) throw std::runtime_error("engine: context is full");
+        if (toks[b] < 0 || toks[b] >= hp.vocab) throw std::runtime_error("engine: step_batch() takes vocabulary tokens only");
+        if (sl.passIsTree && !sl.pathRows.empty()) compact_slot(sids[b]);
+        pos[b] = (int) sl.seq.size();
+    }
+    for (int b = 0; b < Bn; ++b) ensure_kv_slot(sids[b], pos[b] + 1);
+
+    useMm8 = passMm8[Bn];
+    embed_rows(toks, Bn, (float *) bDCur.contents, true);
+    fill_rope_rows(bDRope, pos, Bn, hp.ropeBase);
+    if (hasDraft && dp.ropeBase != hp.ropeBase) fill_rope_rows(bDRope2, pos, Bn, dp.ropeBase);
+
+    const size_t slotPartBytes = (size_t) partChunks * hp.NH * (hp.DH + 4) * 4;
+    const int rows1 = hp.NH / hp.NKV;
+    const int nTiles1 = (rows1 + AQ - 1) / AQ;
+    const int qGroups1 = hp.NKV * nTiles1;
+    const int targetChunks1 = std::max(1, (64 + qGroups1 - 1) / qGroups1);
+
+    DAttnArgs slotArgs[EngineOptions::kMaxParallel];
+    int slotNChunks[EngineOptions::kMaxParallel];
+
+    for (int il = 0; il < hp.nLayers; ++il) {
+        const LayerW & L = layers[il];
+        const int tk = hasDraft ? tapOf[il] : -1;
+        resnorm(Bn, B(bDCur), il > 0 ? 1 : 0, B(bDA),
+                il > 0 ? B(layers[il - 1].small, layers[il - 1].oPF * 4) : B(nil),
+                B(L.small, L.oN1 * 4), hp.eps,
+                B(bDXh), LDX, B(nil), tk >= 0 ? B(bDFeat, (size_t) tk * D * 2) : B(nil), FD, /*emitXS=*/true);
+        mv(Bn, 0, L.IN, B(bDXh), LDX, B(bDP), AIN, /*xsReady=*/true);
+
+        // Per-slot Q/K/V prep into each slot's KV cache (concurrent across slots)
+        for (int b = 0; b < Bn; ++b) {
+            if (b > 0) par();
+            const int s = sids[b];
+            APrepArgs pa{1u, (uint32_t) pos[b], AIN, 0, 0, 2 * DQ, 2 * DQ + DKV, (uint32_t) hp.NKV,
+                         L.swa ? 2u : 0u, 1.0f / sqrtf((float) hp.DH), hp.eps, 0};
+            const B pRow(bDP, (size_t) b * AIN * 4);
+            const B rRow(bDRope, (size_t) b * hp.DH * 4);
+            const B qRow(bDQG, (size_t) b * DQ * 2);
+            if (kv8) groups("k_attn_prep8", pa, {pRow, B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), rRow, qRow, kv_k_slot(s, il), kv_v_slot(s, il), kv_ks_slot(s, il), kv_vs_slot(s, il), B(nil)}, hp.NH + 2 * hp.NKV, 1, 32);
+            else groups("k_attn_prep", pa, {pRow, B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), rRow, qRow, kv_k_slot(s, il), kv_v_slot(s, il)}, hp.NH + 2 * hp.NKV, 1, 32);
+        }
+
+        // Per-slot attention chunks (concurrent across slots, disjoint slices of bPart)
+        const int win = L.swa ? hp.win : 0;
+        for (int b = 0; b < Bn; ++b) {
+            if (b > 0) par();
+            const int s = sids[b];
+            const int p0 = pos[b];
+            const int kBase = win && p0 + 1 > win ? (p0 + 1 - win) / AC * AC : 0;
+            const int totalKeys = p0 + 1 - kBase;
+            int ck = ((totalKeys + targetChunks1 - 1) / targetChunks1 + AC - 1) / AC * AC;
+            ck = std::max(256, std::min(CHUNK_KEYS, ck));
+            const int nChunks = std::min(partChunks, std::max(1, (totalKeys + ck - 1) / ck));
+            if (nChunks * ck < totalKeys) ck = ((totalKeys + nChunks - 1) / nChunks + AC - 1) / AC * AC;
+            slotNChunks[b] = nChunks;
+            slotArgs[b] = DAttnArgs{(uint32_t) p0, (uint32_t) nChunks, (uint32_t) ck, (uint32_t) kBase, (uint32_t) hp.NKV,
+                                    (uint32_t) win, 1u, AIN, LDX, DQ, 1u, 0u};
+            fc(1);
+            const B qRow(bDQG, (size_t) b * DQ * 2);
+            const B partSlice(bPart, (size_t) b * slotPartBytes);
+            const B pRow(bDP, (size_t) b * AIN * 4);
+            const B oRow(bDXh, (size_t) b * LDX * 2);
+            if (kv8) groups("d_attn_chunk8", slotArgs[b], {qRow, kv_k_slot(s, il), kv_v_slot(s, il), kv_ks_slot(s, il), kv_vs_slot(s, il), partSlice, B(bTree), pRow, oRow}, nChunks, qGroups1, 32 * ANSG);
+            else groups("d_attn_chunk", slotArgs[b], {qRow, kv_k_slot(s, il), kv_v_slot(s, il), partSlice, B(bTree), pRow, oRow}, nChunks, qGroups1, 32 * ANSG);
+        }
+
+        // Per-slot attention merge for slots with nChunks > 1 (offset bXS by b floats so parallel merges never collide)
+        bool firstMerge = true;
+        bool allMerged = true;
+        for (int b = 0; b < Bn; ++b) {
+            if (slotNChunks[b] <= 1) { allMerged = false; continue; }
+            if (!firstMerge) par();
+            firstMerge = false;
+            fc(1);
+            groups("d_attn_merge", slotArgs[b],
+                   {B(bPart, (size_t) b * slotPartBytes), B(bDP, (size_t) b * AIN * 4),
+                    B(bDXh, (size_t) b * LDX * 2), B(bXS, (size_t) b * 4)},
+                   hp.NH, 1, 32);
+        }
+
+        mv(Bn, 0, L.OUT, B(bDXh), LDX, B(bDA), D, /*xsReady=*/allMerged);
+        resnorm(Bn, B(bDCur), 1, B(bDA), B(L.small, L.oPA * 4), B(L.small, L.oN2 * 4), hp.eps, B(bDXh), LDX, B(nil), B(nil), 0, /*emitXS=*/true);
+        mv(Bn, 0, L.GU, B(bDXh), LDX, B(bDGU), 2 * FF, /*xsReady=*/true);
+        groups("d_swiglu_xs", ActArgs{(uint32_t) Bn, 0, 0, 0}, {B(bDGU), B(bDAct), B(bXS)}, FF / 128, Bn, 32);
+        mv(Bn, 0, L.DN, B(bDAct), FF, B(bDA), D, /*xsReady=*/true);
+        if (il == 1 || il == 17 || il == 35) flush(false);
+    }
+
+    resnorm(Bn, B(bDCur), 1, B(bDA), B(layers.back().small, layers.back().oPF * 4), B(bOutNorm), hp.eps, B(bDXh), LDX, B(nil), B(nil), 0, /*emitXS=*/true);
+    if (hasDraft) {
+        const bool dfcN4 = useMm8 && !dFC.segs.empty() && (dFC.segs[0].fmt == F_N4L || dFC.segs[0].fmt == F_Q4KT);
+        if (dfcN4) {
+            par();
+            fc(Bn);
+            threads("d_xsum", MvArgs{FD, FD, D, (uint32_t) Bn}, {B(bDFeat), B(bXS2)}, FD / 32, Bn);
+        }
+        mv(Bn, 0, head, B(bDXh), LDX, B(bLogits), hp.vocab, /*xsReady=*/true);
+        par();
+        mv(Bn, 0, dFC, B(bDFeat), FD, B(bDA), D, /*xsReady=*/dfcN4, B(bXS2));
+        CapArgs cp{(uint32_t) (Bn * hp.vocab), hp.logitScale, hp.softcap, 0};
+        threads("k_softcap", cp, {B(bLogits)}, (size_t) Bn * hp.vocab, 1);
+        par();
+        resnorm(Bn, B(bDA), 0, B(nil), B(nil), B(bDNorms), dp.eps, B(bDXh), LDX, B(nil), B(nil), 0, /*emitXS=*/true);
+        mv(Bn, 0, dKV, B(bDXh), LDX, B(bDP), dKVALL, /*xsReady=*/true);
+        id<MTLBuffer> dRope = dp.ropeBase != hp.ropeBase ? bDRope2 : bDRope;
+        for (int b = 0; b < Bn; ++b) {
+            if (b > 0) par();
+            inject_kv_slot(sids[b], 1, pos[b], B(bDP, (size_t) b * dKVALL * 4), dKVALL, B(dRope, (size_t) b * hp.DH * 4));
+        }
+    } else {
+        mv(Bn, 0, head, B(bDXh), LDX, B(bLogits), hp.vocab, /*xsReady=*/true);
+        CapArgs cp{(uint32_t) (Bn * hp.vocab), hp.logitScale, hp.softcap, 0};
+        threads("k_softcap", cp, {B(bLogits)}, (size_t) Bn * hp.vocab, 1);
+    }
+    flush(true);
+
+    const double now = now_s();
+    for (int b = 0; b < Bn; ++b) {
+        Slot & sl = slots[sids[b]];
+        sl.seq.push_back(toks[b]);
+        sl.passPos = pos[b]; sl.passN = 1; sl.curRow = 0;
+        sl.passTok[0] = toks[b]; sl.passPar[0] = -1; sl.passDep[0] = 0;
+        sl.passIsTree = false; sl.pathRows.clear();
+        sl.lastPassAcc = 0; sl.curPassAcc = 0;
+        sl.lastUsed = now;
+    }
+    lastStepBatched = true;
+}
+
+void EngineImpl::step_batch(const int * sids, const int32_t * tokens, int n) {
+    if (n <= 0) return;
+    @autoreleasepool {
+        touch_use();
+        if (n == 1) {
+            select_slot(sids[0]);
+            append(tokens[0]);
+            lastStepBatched = false;
+            return;
+        }
+        if (n > maxSlots || n > EngineOptions::kMaxParallel) throw std::runtime_error("engine: step_batch exceeds parallel limit");
+        forward_slots_batch(sids, tokens, n);
+    }
 }
 
 // Move the keys and values of the accepted path of a tree pass from their rows to their positions on the GPU.
-void EngineImpl::compact() {
-    if (passIsTree && !pathRows.empty()) {
+void EngineImpl::compact_slot(int s) {
+    Slot & sl = slots[s];
+    if (sl.passIsTree && !sl.pathRows.empty()) {
         CompactHdr hdr{};
-        for (size_t d = 1; d <= pathRows.size() && hdr.nMoves < 32; ++d) {
-            const size_t r = (size_t) pathRows[d - 1];
+        for (size_t d = 1; d <= sl.pathRows.size() && hdr.nMoves < 32; ++d) {
+            const size_t r = (size_t) sl.pathRows[d - 1];
             if (r == d) continue;
-            hdr.mv[hdr.nMoves++] = {(uint32_t) (passPos + r), (uint32_t) (passPos + d)};
+            hdr.mv[hdr.nMoves++] = {(uint32_t) (sl.passPos + r), (uint32_t) (sl.passPos + d)};
         }
         if (hdr.nMoves > 0) {
             hdr.width = DKV;
-            hdr.layerStride = (uint32_t) ((size_t) kvCap * DKV);
+            hdr.layerStride = (uint32_t) ((size_t) sl.kvCap * DKV);
             if (kv8) {
-                groups("k_compact8", hdr, {B(bKVK), B(bKVKS)}, hp.nLayers, 1, 64);
-                par(); groups("k_compact8", hdr, {B(bKVV), B(bKVVS)}, hp.nLayers, 1, 64);
+                groups("k_compact8", hdr, {B(sl.bKVK), B(sl.bKVKS)}, hp.nLayers, 1, 64);
+                par(); groups("k_compact8", hdr, {B(sl.bKVV), B(sl.bKVVS)}, hp.nLayers, 1, 64);
             } else {
-                groups("k_compact", hdr, {B(bKVK)}, hp.nLayers, 1, 64);
-                par(); groups("k_compact", hdr, {B(bKVV)}, hp.nLayers, 1, 64);
+                groups("k_compact", hdr, {B(sl.bKVK)}, hp.nLayers, 1, 64);
+                par(); groups("k_compact", hdr, {B(sl.bKVV)}, hp.nLayers, 1, 64);
             }
             if (hasDraft) {
                 hdr.width = dDKV;
-                hdr.layerStride = (uint32_t) ((size_t) kvCap * dDKV);
+                hdr.layerStride = (uint32_t) ((size_t) sl.kvCap * dDKV);
                 if (kv8) {
-                    par(); groups("k_compact8", hdr, {B(bDKK), B(bDKKS)}, dp.nLayers, 1, 64);
-                    par(); groups("k_compact8", hdr, {B(bDKV), B(bDKVS)}, dp.nLayers, 1, 64);
+                    par(); groups("k_compact8", hdr, {B(sl.bDKK), B(sl.bDKKS)}, dp.nLayers, 1, 64);
+                    par(); groups("k_compact8", hdr, {B(sl.bDKV), B(sl.bDKVS)}, dp.nLayers, 1, 64);
                 } else {
-                    par(); groups("k_compact", hdr, {B(bDKK)}, dp.nLayers, 1, 64);
-                    par(); groups("k_compact", hdr, {B(bDKV)}, dp.nLayers, 1, 64);
+                    par(); groups("k_compact", hdr, {B(sl.bDKK)}, dp.nLayers, 1, 64);
+                    par(); groups("k_compact", hdr, {B(sl.bDKV)}, dp.nLayers, 1, 64);
                 }
             }
         }
     }
-    passIsTree = false;
-    pathRows.clear();
+    sl.passIsTree = false;
+    sl.pathRows.clear();
 }
 
 // The drafter on the block [anchor, MASK x (nb - 1)] at positions pos..: the anchor is the token about to be
@@ -2057,66 +2613,84 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     @autoreleasepool {
     touch_use();
     const double t0 = now_s();
+    Slot & sl = slots[activeSlot];
+    if (!sl.allocated) alloc_slot_buffers(activeSlot);
+    sl.lastUsed = t0;
+    sl.finishedStop = false;
     size_t common = 0;
-    while (common < seq.size() && common < tokens.size() && seq[common] == tokens[common]) ++common;
+    while (common < sl.seq.size() && common < tokens.size() && sl.seq[common] == tokens[common]) ++common;
     flush(true);
     compact();
-    // Multi-session KV stash: check if a stashed session shares a longer prefix than the live sequence;
-    // also stash the live sequence if an unrelated short/side request is about to discard most of it.
+
+    // Cross-slot GPU prefix fork (pure attention: any prefix length forks cleanly from any allocated GPU slot)
+    int bestGpuSlot = -1;
+    size_t bestGpuCommon = common;
+    for (int s = 0; s < maxSlots; ++s) {
+        if (s == activeSlot || !slots[s].allocated || slots[s].seq.empty()) continue;
+        size_t c = 0;
+        const size_t lim = std::min(slots[s].seq.size(), tokens.size());
+        while (c < lim && slots[s].seq[c] == tokens[c]) ++c;
+        if (c > bestGpuCommon && c >= 64) { bestGpuCommon = c; bestGpuSlot = s; }
+    }
+
+    // Check CPU stash too (prefer GPU slot if tied)
+    size_t bestStashIdx = SIZE_MAX, bestStashCommon = bestGpuCommon;
     if (opt.kv_sessions > 0) {
-        size_t bestIdx = SIZE_MAX, bestCommon = common;
         for (size_t i = 0; i < stash.size(); ++i) {
             size_t c = 0;
             while (c < stash[i].tokens.size() && c < tokens.size() && stash[i].tokens[c] == tokens[c]) ++c;
-            if (c > bestCommon && c >= 64) { bestCommon = c; bestIdx = i; }
-        }
-        if (bestIdx != SIZE_MAX) {
-            // take it out first: stash_current() may evict sessions and so move the others
-            StashedSession chosen = std::move(stash[bestIdx]);
-            stash.erase(stash.begin() + (ptrdiff_t) bestIdx);
-            if (seq.size() >= 64) stash_current();
-            const size_t keepS = std::min(bestCommon, tokens.size() - 1);
-            restore_session(std::move(chosen), (int) keepS);
-            common = bestCommon;
-        } else if (seq.size() >= 256 && common < seq.size() / 2) {
-            stash_current();
+            if (c > bestStashCommon && c >= 64) { bestStashCommon = c; bestStashIdx = i; }
         }
     }
+
+    if (bestStashIdx != SIZE_MAX) {
+        StashedSession chosen = std::move(stash[bestStashIdx]);
+        stash.erase(stash.begin() + (ptrdiff_t) bestStashIdx);
+        if (sl.seq.size() >= 64) stash_current();
+        const size_t keepS = std::min(bestStashCommon, tokens.size() - 1);
+        restore_session(std::move(chosen), (int) keepS);
+        common = bestStashCommon;
+    } else if (bestGpuSlot >= 0) {
+        if (sl.seq.size() >= 256 && common < sl.seq.size() / 2) stash_current();
+        const size_t keepG = std::min(bestGpuCommon, tokens.size() - 1);
+        fork_from_slot(activeSlot, bestGpuSlot, (int) keepG);
+        common = bestGpuCommon;
+    } else if (opt.kv_sessions > 0 && sl.seq.size() >= 256 && common < sl.seq.size() / 2) {
+        stash_current();
+    }
+
     ensure_kv((int) tokens.size() + 1024);
     tm = EngineTimings{};
     // The caches are indexed by position, so going back is free.  At least the last prompt token is
     // evaluated (again) to produce logits.
     const size_t keep = std::min(common, tokens.size() - 1);
-    if (opt.verbose && keep < seq.size())
-        fprintf(stderr, "engine: rollback %zu -> %zu tokens (common prefix %zu)\n", seq.size(), keep, common);
-    seq.resize(keep);
-    ngIndexed = std::min(ngIndexed, (int) keep);     // positions after the kept prefix get new tokens: index them again
-    passN = 0;
-    lastPassAcc = 0;
-    curPassAcc = 0;
+    if (opt.verbose && keep < sl.seq.size())
+        fprintf(stderr, "engine: rollback %zu -> %zu tokens (common prefix %zu)\n", sl.seq.size(), keep, common);
+    sl.seq.resize(keep);
+    sl.ngIndexed = std::min(sl.ngIndexed, (int) keep);     // positions after the kept prefix get new tokens: index them again
+    sl.passN = 0;
+    sl.lastPassAcc = 0;
+    sl.curPassAcc = 0;
     const size_t start = keep;
     const int total = (int) (tokens.size() - start);
     tm.prompt_cached = (int) start;
     int done = 0;
     while (done < total) {
         const int left = total - done;
-        // With persistent Hadamard INT8 weights, prefill has zero weight-expansion overhead so 33+ token
-        // turns run faster through forward_batch; <= BMAX tokens run in one single decode pass.
-        // (MG_DUMP records batches only, so it takes every prompt through forward_batch.)
         const bool viaDecode = dumpF ? false : fastPrefill
             ? (left <= BMAX)
             : (left <= (onTheFlyI8 ? BMAX : 2 * BMAX) || (passCost[BMAX] > 0 && (float) ((left + BMAX - 1) / BMAX) * passCost[BMAX] < (onTheFlyI8 ? 160.0f : 300.0f)));
         const int n = viaDecode ? std::min(BMAX, left) : std::min(NB_, left);
         const bool last = done + n == total;
         const double tb = now_s();
-        const int pos = (int) seq.size();
+        const int pos = (int) sl.seq.size();
         if (viaDecode) {
             run_pass(tokens.data() + start + done, n, pos);
-            curRow = n - 1;     // every row is a prompt token
+            sl.curRow = n - 1;     // every row is a prompt token
         } else {
             forward_batch(tokens.data() + start + done, n, pos, last);
         }
-        seq.insert(seq.end(), tokens.begin() + start + done, tokens.begin() + start + done + n);
+        sl.seq.insert(sl.seq.end(), tokens.begin() + start + done, tokens.begin() + start + done + n);
         done += n;
         prof_report(viaDecode ? "decode (prompt tail)" : "prefill batch", n);
         if (opt.verbose) fprintf(stderr, "engine: %s %d tokens in %.1f ms\n", viaDecode ? "decoded" : "batch of", n, (now_s() - tb) * 1e3);
@@ -2126,16 +2700,19 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     }
     ng_advance();
     tm.prompt_ms = (now_s() - t0) * 1e3;
+    lastStepBatched = false;
     return true;
     }
 }
 
 void EngineImpl::append(int32_t token) {
-    if ((int) seq.size() >= opt.max_ctx) throw std::runtime_error("engine: context is full");
+    Slot & sl = slots[activeSlot];
+    if ((int) sl.seq.size() >= opt.max_ctx) throw std::runtime_error("engine: context is full");
     if (token < 0 || token >= hp.vocab) throw std::runtime_error("engine: append() takes vocabulary tokens only");
     touch_use();
+    sl.lastUsed = now_s();
     ng_advance();
-    const int pos = (int) seq.size();
+    const int pos = (int) sl.seq.size();
     if (dryOn) {
         for (DryTree & t : dry) {
             if (!t.alive) continue;
@@ -2151,23 +2728,23 @@ void EngineImpl::append(int32_t token) {
         dry.erase(std::remove_if(dry.begin(), dry.end(), [](const DryTree & t) { return !t.alive; }), dry.end());
     }
     // a verified draft: its logits are already there
-    if (passN > 0 && pos == passPos + passDep[curRow] + 1) {
-        int hit = -1;
-        for (int j = curRow + 1; j < passN; ++j) if (passPar[j] == curRow && passTok[j] == token) { hit = j; break; }
+    if (sl.passN > 0 && pos == sl.passPos + sl.passDep[sl.curRow] + 1) {
+        const int hit = drafted_row(token);
         if (hit >= 0) {
-            curRow = hit;
-            pathRows.push_back(hit);
-            ++curPassAcc;
+            sl.curRow = hit;
+            sl.pathRows.push_back(hit);
+            ++sl.curPassAcc;
             ++statAccepted;
-            ++statAc[passDep[hit]];
-            if (statOn) fprintf(stderr, "[draft] row %d depth %d p=%.3f accepted\n", hit, passDep[hit], passProb[hit]);
-            seq.push_back(token);
+            ++statAc[sl.passDep[hit]];
+            if (statOn) fprintf(stderr, "[draft] row %d depth %d p=%.3f accepted\n", hit, sl.passDep[hit], sl.passProb[hit]);
+            sl.seq.push_back(token);
+            lastStepBatched = false;
             return;
         }
-        if (statOn) fprintf(stderr, "[draft] no node for the token after row %d (depth %d)\n", curRow, passDep[curRow]);
+        if (statOn) fprintf(stderr, "[draft] no node for the token after row %d (depth %d)\n", sl.curRow, sl.passDep[sl.curRow]);
     }
-    lastPassAcc = curPassAcc;
-    curPassAcc = 0;
+    sl.lastPassAcc = sl.curPassAcc;
+    sl.curPassAcc = 0;
     @autoreleasepool {
         int32_t toks[BMAX];
         int par[BMAX];
@@ -2196,7 +2773,7 @@ void EngineImpl::append(int32_t token) {
             int32_t tail[32];
             int tailLen = 0;
             const int tStart = std::max(0, pos - 31);
-            for (int i = tStart; i < pos; ++i) tail[tailLen++] = seq[i];
+            for (int i = tStart; i < pos; ++i) tail[tailLen++] = sl.seq[i];
             tail[tailLen++] = token;
             int matchLen = 0;
             const int matchPos = lookupOn ? ng_lookup(tail, tailLen, pos, &matchLen) : -1;
@@ -2204,12 +2781,12 @@ void EngineImpl::append(int32_t token) {
             int take = -1;
             float rate = 0;
             // Zero-drafter-cost burst when actively copying verbatim multi-line code spans from context
-            if (treeOn && lookupOn && !dryOn && matchPos >= 0 && matchLen >= 16 && lastPassAcc >= 10 && matchPos + 4 < pos) {
+            if (treeOn && lookupOn && !dryOn && matchPos >= 0 && matchLen >= 16 && sl.lastPassAcc >= 10 && matchPos + 4 < pos) {
                 nodes.clear();
                 nodes.push_back({token, -1, 0, 0, 1.0f});
                 float pJoint = 1.0f;
                 for (int k = 0; (int) nodes.size() < budget && matchPos + 1 + k < pos; ++k) {
-                    const int32_t ct = seq[matchPos + 1 + k];
+                    const int32_t ct = sl.seq[matchPos + 1 + k];
                     if (ct < 0 || ct >= hp.vocab) break;
                     pJoint *= 0.93f;
                     nodes.push_back({ct, k, k + 1, 0, pJoint});
@@ -2238,7 +2815,7 @@ void EngineImpl::append(int32_t token) {
                             int32_t cTail[32];
                             int cLen = 0;
                             const int ctxNeed = std::min(pos, 32 - plen);
-                            for (int i = pos - ctxNeed; i < pos; ++i) cTail[cLen++] = seq[i];
+                            for (int i = pos - ctxNeed; i < pos; ++i) cTail[cLen++] = sl.seq[i];
                             for (int i = plen - 1; i >= 0; --i) cTail[cLen++] = nodes[path[i]].tok;
                             int cMatchLen = 0;
                             const int cPos = ng_lookup(cTail, cLen, pos, &cMatchLen);
@@ -2247,7 +2824,7 @@ void EngineImpl::append(int32_t token) {
                                 int cur = bestLeaf;
                                 float curP = nodes[cur].prob;
                                 for (int k = 0; nodes[cur].depth + 1 < budget && cPos + 1 + k < pos; ++k) {
-                                    const int32_t ct = seq[cPos + 1 + k];
+                                    const int32_t ct = sl.seq[cPos + 1 + k];
                                     if (ct < 0 || ct >= hp.vocab) break;
                                     curP = std::min(curP * pStep, nodes[cur].prob * 0.99f);
                                     if (curP < 0.04f) break;
@@ -2259,14 +2836,13 @@ void EngineImpl::append(int32_t token) {
                             }
                         }
                         // 2) Graft context suffix continuation from the root only on strong multi-token matches (>= 8 tokens)
-                        // without inflating DFlash probabilities, so DFlash's neural branches are never evicted by noisy 4-grams.
                         if (matchPos >= 0 && matchLen >= 8) {
                             const float pStep = matchLen >= 16 ? 0.93f : (matchLen >= 12 ? 0.86f : 0.72f);
                             int cur = 0;
                             float curP = matchLen >= 16 ? 0.96f : (matchLen >= 12 ? 0.85f : 0.60f);
                             const int maxSteps = matchLen >= 16 ? std::min(budget - 1, 24) : std::min(budget - 1, 10);
                             for (int k = 0; k < maxSteps && nodes[cur].depth + 1 < budget && matchPos + 1 + k < pos; ++k) {
-                                const int32_t ct = seq[matchPos + 1 + k];
+                                const int32_t ct = sl.seq[matchPos + 1 + k];
                                 if (ct < 0 || ct >= hp.vocab) break;
                                 curP *= pStep;
                                 int found = -1;
@@ -2321,7 +2897,7 @@ void EngineImpl::append(int32_t token) {
                 take = choose(draftCost, &rate);
             }
             for (int i = 1; i <= take; ++i) {
-                passProb[n] = nodes[i].prob;
+                sl.passProb[n] = nodes[i].prob;
                 if (nodes[i].depth < BMAX) ++statDr[nodes[i].depth];
                 par[n] = nodes[i].parent;
                 toks[n++] = nodes[i].tok;
@@ -2336,7 +2912,7 @@ void EngineImpl::append(int32_t token) {
         statDrafted += n - 1;
         prof_report("pass", n);
     }
-    seq.push_back(token);
+    sl.seq.push_back(token);
 }
 
 EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
@@ -2362,9 +2938,17 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
     kv8 = opt.kv8 || (getenv("MG_KV8") && atoi(getenv("MG_KV8")) != 0);
     if (getenv("MG_DUMP")) kv8 = false;   // the dump reads the caches as FP16
     if (getenv("MG_SESSIONS")) opt.kv_sessions = atoi(getenv("MG_SESSIONS"));
+    if (const char * v = getenv("MG_STASH_TTL_S")) stashTtlS = std::max(0.0, atof(v));
+    if (const char * v = getenv("MG_DRAFT_TURNS")) draftTurns = std::max(0, atoi(v));
+    if (const char * v = getenv("MG_STASH_STOP_TTL_S")) stashStopTtlS = std::max(0.0, atof(v));
     const uint64_t physMem = [NSProcessInfo processInfo].physicalMemory;
     if (getenv("MG_LOW_MEM")) opt.low_mem = true;
+    if (getenv("MG_PRECISE") && atoi(getenv("MG_PRECISE")) != 0) { opt.precise = true; opt.fast = false; }
+    useFast = (opt.fast || (getenv("MG_FAST") && atoi(getenv("MG_FAST")) != 0)) && !opt.precise && !getenv("MG_DUMP");
     fastPrefill = !opt.low_mem && !opt.precise && !getenv("MG_DUMP") && physMem >= (80ull << 30);
+    if (opt.parallel == 0 && getenv("MG_PARALLEL")) opt.parallel = atoi(getenv("MG_PARALLEL"));
+    if (opt.parallel > 0) maxSlots = std::clamp(opt.parallel, 1, EngineOptions::kMaxParallel);
+    else maxSlots = (physMem >= (96ull << 30) && !opt.low_mem) ? 8 : (physMem >= (64ull << 30) ? 6 : 4);
 
     dev = MTLCreateSystemDefaultDevice();
     if (!dev) throw std::runtime_error("engine: no Metal device");
@@ -2384,7 +2968,11 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
     if (!opt.draft_model.empty()) dfile = std::make_unique<GGUF>(opt.draft_model);
     load_hparams(gguf);
     build_library();
-    load_weights(gguf);
+    @autoreleasepool {
+        load_weights(gguf);
+        rset_commit();
+    }
+    weightGpuBytes = (size_t) [dev currentAllocatedSize];
     alloc_state();
     // warm up: build every pipeline and fault in the scratch buffers so the first request is not slow
     {
@@ -2430,6 +3018,8 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
             specs.push_back({"k_conv", -1, 0, 0});
         }
         if (fmtBytes[F_Q4KT]) specs.push_back({"d_mv1_q4kt", -1, 0, 0});
+        if (fmtBytes[F_N4L]) specs.push_back({"d_mv1_n4l", -1, 0, 0});
+        if (fmtBytes[F_Q8T]) specs.push_back({"d_mv1_q8t", -1, 0, 0});
         if (tryMm8) {
             if (fmtBytes[F_Q8T]) {
                 specs.push_back({"d_mm8_8", -1, 0, 0});

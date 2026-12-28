@@ -486,7 +486,7 @@ inline void encode_row(uint32_t type, const uint8_t * src, size_t r, size_t K, i
         }
         return;
     }
-    if (type == GG_IQ3_S || type == GG_IQ3_XXS || type == GG_IQ2_S || type == GG_IQ2_XXS) {     // signed codebook magnitudes -> nibbles
+    if ((type == GG_IQ3_S && fmt == F_N4) || fmt == F_N4X || fmt == F_N4D) {     // signed codebook magnitudes -> nibbles
         dequant_range(type, src, e0, e0 + K, tmp);
         const size_t bsz = type == GG_IQ2_S ? 82 : type == GG_IQ2_XXS ? 66 : type == GG_IQ3_XXS ? 98 : 110;
         static const int mag3s[8] = {1, 3, 5, 7, 9, 11, 13, 15}, mag3x[8] = {4, 12, 20, 28, 36, 44, 52, 62}, mag2s[3] = {8, 25, 43};

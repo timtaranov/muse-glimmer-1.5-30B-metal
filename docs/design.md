@@ -8,7 +8,8 @@ this folder.
 
 ## Measurements
 
-The tables in the README were measured on 2026-12-23 through the chat API (`reasoning_effort: low`,
+The single-request tables in the README were measured on 2026-12-23 (2.4K and 40K tokens on Q8_0 and Q4_K_XL again on 2026-12-27, with
+`--fast`; the ranges cover both days) through the chat API (`reasoning_effort: low`,
 greedy): llama.cpp source code of the given length with one of two requests (write a function in the
 same style; list the first ten functions), 256 tokens each, one server after the other. Prompt speeds
 are those of the first request; the second one reuses its cache. Every case was run once, except that
@@ -93,7 +94,7 @@ What these numbers depend on:
   [8-bit prompt processing](#8-bit-prompt-processing), whatever the model file. `--low-mem`
   makes them block by block in a 0.27 GB buffer and `--precise` does without them. Files with weights
   outside the plain 8-bit and 4-bit formats (IQ2, IQ3) use full precision with `--low-mem`.
-- **Saved conversations:** see [Prompt cache](#how-the-engine-works); an eighth of the Mac's memory at
+- **Conversations:** those on the GPU take what their context needs, see [below](#several-conversations). Those set aside take an eighth of the Mac's memory at
   most, never more than 16 GB, or 4 GB with `--low-mem`.
 - **Context:** the attention cache takes 73 KB per token of context with the drafter (53 KB
   without): 0.75 GB at 10K tokens, 7.3 GB at 100K. `--kv8` halves that.
@@ -104,7 +105,7 @@ For a coding agent on another machine, start the server with `--host 0.0.0.0 --a
 
 Endpoints: `/v1/chat/completions` (streaming, tools, `reasoning_content`), `/v1/completions`,
 `/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/apply-template`. Responses carry a
-llama.cpp-style `timings` object. One request runs at a time; others queue.
+llama.cpp-style `timings` object. Up to eight requests run [at the same time](#several-conversations); others queue.
 
 The server listens on localhost only by default. `--api-key` adds a bearer-token check, but it
 is a plain HTTP server meant for local use: put it behind a proxy before exposing it to a network.
@@ -198,9 +199,83 @@ speeds in the README are. It is on by default and has a cost in accuracy:
 - **To turn it off** start the server with `--precise`: prompts run at about 1,000 tok/s and the server
   takes 25 GB less memory. Up to v0.2.0 that was what `--low-mem` did.
 
+## 4-bit generation (`--fast`)
+
+`--fast` holds the layer matrices and the output head in 4 bits for generation when the file stores them with more. With `Q8_0` that is
+every matrix, 12 GB less to keep and to read per pass. Weights that are already 4 bits or fewer stay as they are, so
+Q4_K_XL and IQ2_XXS run at their normal speed.
+
+- **Speed**, `Q8_0`: 84–106 instead of 58–63 tok/s with the drafter at 2.4K tokens, 70–102 instead of 54–77 at 40K (same day, one run each); without
+  it 27–28 instead of 18–19.
+- **Accuracy**, `Q8_0`, against the default over 128 teacher-forced steps after 2K tokens: mean KL divergence 0.019, the most likely
+  token changed 7 times. The greedy text parted from llama.cpp's after 6 tokens (48 of 48 the same by default).
+- **Prompts** still use 8-bit copies made from the original weights. With `--low-mem` they are made from the 4-bit
+  ones: the logits after a 2K-token prompt are then 8.5% RMS from llama.cpp's instead of 3.4%.
+
+## Several conversations
+
+The engine has several slots on the GPU, each with its own conversation: attention caches, the drafter's caches and the index for context
+lookup. `-np N` sets their number, 1 to 12; `auto`, the default, is 8 on Macs with 96 GB of memory or more, 6 with 64 GB or with `--low-mem`, and 4 below
+that. Requests beyond that wait in a first-come, first-served queue; one whose client goes away leaves it. One thread runs the engine.
+
+- **One to three requests** with the drafter loaded take turns: each gets one drafted pass with all its accepted tokens, then the next. A pass costs
+  nearly the same for 1 and 16 tokens, so with few requests drafts fill it better than other requests do.
+- **Four or more**, or two or more without the drafter, are generated as a batch: each pass evaluates one token of every answer, without drafts. The weights are read once per pass for all of
+  them, which is where the gain comes from. The drafter's caches are kept up to date, so drafting resumes when fewer are left.
+- **Prompts** are processed one at a time, ahead of generation. Running answers pause meanwhile.
+- **Choosing a slot.** A request takes the idle slot that shares the longest beginning with it (at least 64 tokens), else an empty one, else that of an idle conversation: first of those
+  whose last answer ended normally, then the least recently used. What it displaces is set aside (`--sessions`, 3 by default).
+- **Expiry.** A conversation is dropped after some time without use, in a slot or set aside, the latest one included: 2 minutes when its last answer
+  ended normally (`MG_STASH_STOP_TTL_S`, in seconds), so that finished subagents free their memory soon, and 5 minutes when it ended in a tool call or
+  at the token limit (`MG_STASH_TTL_S`). 0 turns either off. The server cannot tell a subagent from a chat waiting for its user.
+- **Status line.** While it is working, the server prints speeds, running requests and memory use every 3 seconds; `MG_STATS_INTERVAL_S` changes that,
+  0 turns it off.
+
+Measured on 2026-12-27 with the drafter loaded. Distinct 1.8K-token prompts sent at once, 300 greedy tokens each. "Generation" is all answers added up without the time the
+prompts took; "all" is the time until the last answer was complete. One or two runs each:
+
+| Q4_K_XL | 2 requests | 3 requests | 4 requests | 8 requests |
+|---|---|---|---|---|
+| taking turns, generation | **93–95 tok/s** | **85** | 84 | |
+| batch, generation | 47–52 tok/s | 77 | **102–106** | **201–202** |
+| taking turns, all | **8.2–8.3 s** | **13.6 s** | 18.3 s | |
+| batch, all | 13.6–15.0 s | 15.0 s | **15.7–16.0 s** | **20.3–21.1 s** |
+| v0.3.0 (one after the other), all | 9.5 s | | 20.2 s | 39.0 s |
+
+The bold figures are what the server does. With Q8_0, turns and batch take 12.5 and 18.5 s for two requests, 18.1 and 19.9 s for three, 24.1 and 21.0 s for four.
+
+Against llama.cpp (`llama-server -np 8 -c 65536 -fa on`, build of 2026-12-19, all layers on the GPU), the same requests streamed to both. This counts the tokens that arrive
+while all eight are generating; the last column is all answers divided by the time for the whole set. Two runs each here, one or two with llama.cpp:
+
+| File | Server | 8 requests | 8 requests, with prompts |
+|---|---|---|---|
+| Q8_0 | default | 137–140 tok/s | 90–91 |
+| | `--fast` | 203–204 tok/s | 113–115 |
+| | llama.cpp | 114 tok/s | 49 |
+| UD-Q4_K_XL | default | 201–202 tok/s | 113–115 |
+| | llama.cpp | 132–134 tok/s | 52–53 |
+| | llama.cpp, `draft-dflash` | 68 tok/s | 38 |
+| UD-IQ2_XXS | default | 96–97 tok/s | 69–71 |
+| | llama.cpp | 146 tok/s | 54 |
+
+With Q4_K_XL and the drafter:
+
+| | Result |
+|---|---|
+| Single request | same tokens as v0.3.0 (8 of 8 answers of 300 tokens) |
+| Three in turns, eight in a batch, against each alone | the same 300 tokens for 2 of 3 and 5 of 8, the others part after 42–202 at a near-tie; log-probabilities up to there differ by at most 0.0034 on average, as when a request is repeated |
+| 2,200-token answer with three short requests during it | 112 instead of 114 tok/s |
+| Those short requests, from sending to complete answer | 0.6–1.0 s (v0.3.0: 12–21 s) |
+| Pause of a running answer while a 41K-token prompt is processed | 29 s (v0.3.0 finished the answer first) |
+| Four subagents at once with 12K tokens in common, first turn | 12,670, 465, 476 and 471 tokens evaluated |
+| Their second turn | 17–85 tokens evaluated, 0.05–0.12 s each (v0.3.0: about 500, 0.4–0.5 s) |
+| Return to a 60K-token conversation after an unrelated request | 0.16 s (47 s to evaluate it) |
+| Edit in the middle of a 41K-token conversation | the 20,878 tokens after it evaluated, 15 s |
+| Memory after eight short conversations | 48 GB (v0.3.0: 43 GB) |
+
 ## Limitations in detail
 
-- One model architecture, one request at a time. Text and images only: video
+- One model architecture. Text and images only: video
   parts return 400. Images must be sent inline (base64).
 - Output follows llama.cpp closely but not bit for bit. Against llama.cpp with a full-precision
   attention cache, logits differ by 0.04–0.8% RMS at full precision (`--precise`) and by 1.4–3.7%
@@ -369,6 +444,8 @@ Two paths share the weights and the attention cache (`src/engine.mm`, `src/kerne
    candidate with a parent row. A row's position is the pass's position plus its depth, its keys
    and values are written at cache row "position of the pass + row", and it attends to the cache
    before the pass and to its ancestors only (a 32-bit mask per row in `d_attn_chunk`).
+   With several requests (`forward_slots_batch`) a pass holds one row per request instead: the matrices are multiplied once
+   for all rows, attention runs per request on its own caches, and the drafter's caches are filled as well.
 3. **Drafting** (`draft_block`, `build_tree`): the drafter's 5 blocks in 4-bit tiled `F_N4L`,
    4-split GPU `k_topk16` extraction, NEON `Q8_0` selector scoring, and hybrid DFlash + context
    4-gram tree construction up to depth 31.
@@ -380,7 +457,8 @@ Two paths share the weights and the attention cache (`src/engine.mm`, `src/kerne
 5. **Prompt cache:** the caches are indexed by position and there is no other state, so
    `set_prompt` keeps the common prefix and evaluates the rest. Rows of rejected drafts are
    simply overwritten. Turns of ≤ 32 new tokens run in a single generation pass; 33+ tokens use
-   `forward_batch`. When a request shares less than half of the current conversation, that conversation's
+   `forward_batch`. A request can also start from a copy of the beginning it shares with a conversation in
+   another slot. When a request takes over a slot and shares less than half of the conversation in it, that conversation's
    caches are copied aside (up to `--sessions`, within the memory limit, least recently used dropped
    first) and copied back when a request continues it. Setting aside a 41K-token conversation (3 GB)
    added about 0.2 s to the unrelated request; returning to it took 0.07 s.
@@ -390,7 +468,7 @@ Start-up builds every pipeline, then at position 2,048 of a made-up prompt measu
 prints the table with `--verbose` (`*` marks sizes that use the matmul kernels). The sizes in
 between are filled in as steps, since a pass costs what its bucket costs.
 
-The attention caches are four buffers that grow by doubling, up to `--ctx` plus the space a batch
+The attention caches are four buffers per slot. They start at 8,192 tokens and grow to 16,384, then by 8,192 at a time and from 65,536 by 16,384, up to `--ctx` plus the space a batch
 and a pass need; a context that would need a buffer larger than Metal allows on the machine is
 refused with a message to lower `--ctx`. Dimensions the kernels take for granted (widths that are
 multiples of 128, an FFN that is a whole multiple of the width) are checked when the file is
@@ -399,7 +477,8 @@ loaded.
 Debugging aids, all environment variables: `MG_PROF=1` (stage times, `2` for per-kernel in
 passes), `MG_STATS=1` (every draft's confidence and fate), `MG_DUMP=FILE` (activations of prompt
 batches for `build/cmp_dump`; full-precision prompts only), `MG_LOW_MEM=1` (same as `--low-mem`), `MG_KV8=1` (same as `--kv8`;
-ignored with `MG_DUMP`), `MG_SESSIONS=N` (same as `--sessions N`), `MG_SERIAL=1` (no overlapping kernels),
+ignored with `MG_DUMP`), `MG_SESSIONS=N` (same as `--sessions N`), `MG_FAST=1` (same as `--fast`), `MG_PRECISE=1` (same as `--precise`), `MG_PARALLEL=N` (same as `-np N`),
+`MG_DRAFT_TURNS=N` (up to N requests take turns with drafts, default 3, 0 = always batch), `MG_SERIAL=1` (no overlapping kernels),
 `MG_SK_ATTN=0` (do not split the attention projections), `MG_FORCE_Q8=1` (hold every quantized weight in 8 bits),
 `MG_LOOKUP=0` (no context lookup), `MG_DRAFT_Q8=1` (keep the drafter in 8 bits), `MG_MM8=0/1` (never / always use the integer matmul), `MG_TILED=0` (store 8-bit rows untiled),
 `MG_DRAFT_BIAS=x` (scale the drafter's probabilities), `MG_TREE=0` (verify the best chain only),

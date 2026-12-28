@@ -49,10 +49,18 @@ void usage(const char * prog, const std::string & default_model) {
            "  --batch N        prompt-processing batch size (default: engine default)\n"
            "  --draft N        candidate tokens verified per generation pass, 0-31, 0 = off\n"
            "                   (default 31; drafts are verified, so the output is the same for any N)\n"
+           "  -np, --parallel N\n"
+           "                   requests answered together, 1-12 or auto (default) by memory: 8 with 96 GB or\n"
+           "                   more, 6 with 64 GB or with --low-mem, 4 below that. With the drafter, up to 3 requests\n"
+           "                   take turns, each with its drafts; more are generated as one batch\n"
            "  --low-mem        skip persistent 8-bit prefill weight copies (25 GB less memory; on-the-fly\n"
            "                   8-bit Hadamard prefill; default on Macs with under 80 GB)\n"
            "  --precise        process prompts at full precision (16 bits) instead of in 8 bits: also 25 GB less\n"
            "                   memory, output closer to llama.cpp's, prompts at less than half the speed\n"
+           "  --fast           fastest decode: generate from 4-bit copies of higher-precision layer matrices and\n"
+           "                   the output head (faster decode & less memory on Q8/Q6/Q5/BF16 models, not exact;\n"
+           "                   prompts keep their precision, except with --low-mem; of --fast and --precise the\n"
+           "                   last one given counts)\n"
            "  --kv8            8-bit attention cache: half the memory per token of context, slightly less accurate;\n"
            "                   long prompts slightly faster, generation speed unchanged\n"
            "  --sessions N     stashed prompt-cache sessions kept in RAM for fast context switching\n"
@@ -148,10 +156,21 @@ int main(int argc, char ** argv) {
                 fprintf(stderr, "error: --draft must be 0-31\n");
                 return 2;
             }
+        } else if (arg == "--parallel" || arg == "-np" || arg == "--np") {
+            if (i + 1 < argc && !strcmp(argv[i + 1], "auto")) { ++i; eopt.parallel = 0; continue; }
+            int_value(eopt.parallel, 1);
+            if (eopt.parallel > mg::EngineOptions::kMaxParallel) {
+                fprintf(stderr, "error: --parallel must be 1-%d\n", mg::EngineOptions::kMaxParallel);
+                return 2;
+            }
         } else if (arg == "--low-mem") {
             eopt.low_mem = true;
+        } else if (arg == "--fast") {
+            eopt.fast = true;
+            eopt.precise = false;
         } else if (arg == "--precise") {
             eopt.precise = true;
+            eopt.fast = false;
         } else if (arg == "--kv8") {
             eopt.kv8 = true;
         } else if (arg == "--sessions") {
@@ -220,7 +239,9 @@ int main(int argc, char ** argv) {
                 return 1;
             }
         }
-        fprintf(stderr, "model ready: vocab %d, context %d tokens%s\n", engine->n_vocab(), engine->max_ctx(), vision ? ", image input on" : "");
+        char par_buf[48] = "";
+        if (engine->max_slots() > 1) snprintf(par_buf, sizeof(par_buf), ", up to %d requests at once", engine->max_slots());
+        fprintf(stderr, "model ready: vocab %d, context %d tokens%s%s\n", engine->n_vocab(), engine->max_ctx(), par_buf, vision ? ", image input on" : "");
         return mg::run_server(*engine, tokenizer, gguf, sopt, vision.get());
     } catch (const std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
